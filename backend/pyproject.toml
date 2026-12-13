@@ -1,0 +1,41 @@
+[project]
+name = "proofed-api"
+version = "0.1.0"
+description = "Proofed API: agentic RAG with citations, evals and an admin console"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "pydantic-settings>=2.4",
+  "psycopg[binary]>=3.2",
+  "psycopg-pool>=3.2",
+  "pyjwt[crypto]>=2.9",
+  "httpx>=0.27",
+  "python-multipart>=0.0.9",
+  "pymupdf>=1.24",
+  "python-docx>=1.1",
+  "python-pptx>=1.0",
+  "selectolax>=0.3",
+  "fastembed>=0.4",
+  "numpy>=1.26",
+  "google-genai>=1.0",
+  "psutil>=6.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.ruff]
+line-length = 160
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/fixtures/*" = ["E501"]  # fixture prose
