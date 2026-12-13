@@ -1,0 +1,18 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "frontend",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "frontend", "run", "dev"],
+      "port": 3000
+    },
+    {
+      "name": "backend",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": ["--directory", "backend", "run", "--env-file", ".env.local", "uvicorn", "app.main:app", "--port", "8000"],
+      "env": { "PROOFED_ENV_FILE": ".env.local" },
+      "port": 8000
+    }
+  ]
+}
