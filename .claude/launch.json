@@ -13,6 +13,13 @@
       "runtimeArgs": ["--directory", "backend", "run", "--env-file", ".env.local", "uvicorn", "app.main:app", "--port", "8000"],
       "env": { "PROOFED_ENV_FILE": ".env.local" },
       "port": 8000
+    },
+    {
+      "name": "backend-hosted",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": ["--directory", "backend", "run", "uvicorn", "app.main:app", "--port", "8000"],
+      "env": { "PROOFED_ENV_FILE": ".env" },
+      "port": 8000
     }
   ]
 }
