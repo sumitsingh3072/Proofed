@@ -28,7 +28,7 @@ def test_bad_and_expired_tokens_are_401(client, make_user):
     expired = jwt.encode(
         {"sub": "00000000-0000-0000-0000-000000000001", "role": "authenticated", "aud": "authenticated",
          "exp": int(time.time()) - 60},
-        s.supabase_jwt_secret, algorithm="HS256")
+        s.supabase_jwt_secret or "test-only-hs256-secret-32-bytes-long", algorithm="HS256")
     r = client.get("/me", headers={"Authorization": f"Bearer {expired}"})
     assert r.status_code == 401
     forged = jwt.encode({"sub": "x", "role": "authenticated", "aud": "authenticated", "exp": int(time.time()) + 600},
