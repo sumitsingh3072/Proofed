@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { AuthShell, GoogleButton, OrDivider } from "@/components/onboarding";
 import { Button, Field } from "@/components/ui";
-import { ApiError, sendPasswordReset, signIn, signInWithGoogle } from "@/lib/api";
+import { ApiError, signIn, signInWithGoogle } from "@/lib/api";
 import { getDb } from "@/lib/store";
 
 export default function LoginPage() {
@@ -14,7 +14,6 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
 
   const after = () => router.push(getDb().collection ? "/chat" : "/onboarding/collection");
 
@@ -78,27 +77,10 @@ export default function LoginPage() {
           <Button type="submit" variant="primary" size="lg" disabled={busy}>
             {busy ? "Signing in…" : "Sign in"}
           </Button>
-          <button
-            type="button"
-            className="text-sm text-lime hover:text-white"
-            onClick={async () => {
-              setError(null);
-              try {
-                await sendPasswordReset(email);
-                setNote(`If ${email} has an account, a reset link is on its way.`);
-              } catch (err) {
-                setError(err instanceof ApiError ? err.message : "Couldn't send the reset email.");
-              }
-            }}
-          >
+          <Link href="/reset" className="text-sm text-lime no-underline hover:text-white">
             Forgot password?
-          </button>
+          </Link>
         </div>
-        {note && (
-          <p role="status" className="text-sm text-lime">
-            {note}
-          </p>
-        )}
       </form>
     </AuthShell>
   );

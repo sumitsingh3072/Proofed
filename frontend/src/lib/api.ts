@@ -1,13 +1,14 @@
 "use client";
 
 /**
- * API client. Auth goes to Supabase (supabase-js); everything else goes to the
- * FastAPI backend with the user's access token. Results land in lib/store.ts,
+ * API client. Signing in goes to Neon Auth; everything else goes to the FastAPI
+ * backend with the user's access token. Results land in lib/store.ts,
  * which the screens read.
  */
+import { announceAuthChange } from "./auth";
+import { authCall, forgetToken, neonAuth, sessionUserId } from "./authClient";
 import { ApiError, http } from "./http";
 import { getDb, resetStore, update } from "./store";
-import { supabase } from "./supabase";
 import type {
   ApiKey,
   ChatSession,
@@ -118,25 +119,27 @@ function pollDocs() {
 
 /* ---------- auth ---------- */
 
-function authMessage(msg: string): string {
-  if (/database error saving new user/i.test(msg)) return "Sign-ups are paused right now. Try again later.";
-  if (/invalid login credentials/i.test(msg)) return "Email or password is wrong.";
-  if (/email not confirmed/i.test(msg)) return "Verify your email first. We sent you a new code.";
-  if (/token has expired or is invalid/i.test(msg)) return "That code didn't work or has expired. Request a new one.";
-  if (/rate limit/i.test(msg)) return "Too many attempts. Wait a minute and try again.";
-  return msg;
+// Kept in memory only, to sign in right after the email is verified.
+let pendingPassword: string | null = null;
+
+async function finishSignIn() {
+  forgetToken();
+  announceAuthChange();
+  await loadAll();
 }
+
+const sendCode = (email: string) => authCall(neonAuth().emailOtp.sendVerificationOtp({ email, type: "email-verification" }));
 
 export async function signUp(email: string, password: string) {
   if (password.length < 12) throw new ApiError("Use at least 12 characters.");
   try {
     await refreshStatus();
   } catch {
-    /* API down: Supabase still decides */
+    /* API down: it refuses new accounts itself while sign-ups are paused */
   }
   if (getDb().signupsPaused) throw new ApiError("Sign-ups are paused right now. Try again later.");
-  const { error } = await supabase().auth.signUp({ email, password });
-  if (error) throw new ApiError(authMessage(error.message));
+  await authCall(neonAuth().signUp.email({ email, password, name: email.split("@")[0] }));
+  pendingPassword = password;
   update((d) => ({ ...d, pendingEmail: email }));
 }
 
@@ -144,98 +147,102 @@ export async function verifyCode(code: string) {
   if (!/^\d{6}$/.test(code)) throw new ApiError("Enter all 6 digits.");
   const email = getDb().pendingEmail;
   if (!email) throw new ApiError("Start again from sign up so we know which email to check.");
-  const { error } = await supabase().auth.verifyOtp({ email, token: code, type: "signup" });
-  if (error) throw new ApiError(authMessage(error.message));
+  await authCall(neonAuth().emailOtp.verifyEmail({ email, otp: code }));
+  if (!(await sessionUserId())) {
+    if (!pendingPassword) throw new ApiError("Your email is verified. Sign in to continue.");
+    await authCall(neonAuth().signIn.email({ email, password: pendingPassword }));
+  }
+  pendingPassword = null;
   update((d) => ({ ...d, pendingEmail: null }));
-  await loadAll();
+  await finishSignIn();
 }
 
 export async function resendCode() {
   const email = getDb().pendingEmail;
-  if (!email) return;
-  const { error } = await supabase().auth.resend({ type: "signup", email });
-  if (error) throw new ApiError(authMessage(error.message));
+  if (email) await sendCode(email);
 }
 
 export async function signIn(email: string, password: string) {
   if (!email.includes("@")) throw new ApiError("Enter a valid email.");
   if (!password) throw new ApiError("Enter your password.");
-  const { error } = await supabase().auth.signInWithPassword({ email, password });
-  if (error) {
-    if (/email not confirmed/i.test(error.message)) {
+  try {
+    await authCall(neonAuth().signIn.email({ email, password }));
+  } catch (e) {
+    if (e instanceof ApiError && /verify your email/i.test(e.message)) {
+      pendingPassword = password;
       update((d) => ({ ...d, pendingEmail: email }));
-      await supabase().auth.resend({ type: "signup", email });
+      await sendCode(email);
     }
-    throw new ApiError(authMessage(error.message));
+    throw e;
   }
-  await loadAll();
+  await finishSignIn();
 }
 
 export async function signInWithGoogle() {
-  const { error } = await supabase().auth.signInWithOAuth({
-    provider: "google",
-    options: { redirectTo: `${window.location.origin}/chat` },
-  });
-  if (error) throw new ApiError(/not enabled|unsupported provider/i.test(error.message) ? "Google sign-in isn't set up yet. Use email for now." : error.message);
+  await authCall(neonAuth().signIn.social({ provider: "google", callbackURL: `${window.location.origin}/chat` }));
 }
 
 export async function sendPasswordReset(email: string) {
   if (!email.includes("@")) throw new ApiError("Enter your email first.");
-  const { error } = await supabase().auth.resetPasswordForEmail(email, { redirectTo: `${window.location.origin}/account` });
-  if (error) throw new ApiError(authMessage(error.message));
+  await authCall(neonAuth().emailOtp.requestPasswordReset({ email }));
+}
+
+export async function resetPassword(email: string, code: string, password: string) {
+  if (!/^\d{6}$/.test(code)) throw new ApiError("Enter all 6 digits.");
+  if (password.length < 12) throw new ApiError("Use at least 12 characters.");
+  await authCall(neonAuth().emailOtp.resetPassword({ email, otp: code, password }));
+  await signIn(email, password);
 }
 
 export async function signOut() {
-  await supabase().auth.signOut();
+  await authCall(neonAuth().signOut());
+  forgetToken();
   resetStore();
+  announceAuthChange();
 }
 
 /* ---------- account ---------- */
 
-export async function updateAccount(name: string, email: string) {
+export async function updateName(name: string) {
   await http("/me", { method: "PATCH", json: { name } });
-  const current = getDb().user?.email;
-  if (email && current && email !== current) {
-    const { error } = await supabase().auth.updateUser({ email });
-    if (error) throw new ApiError(authMessage(error.message));
-  }
   await refreshMe();
 }
 
-export async function changePassword(password: string) {
-  if (password.length < 12) throw new ApiError("Use at least 12 characters.");
-  const { error } = await supabase().auth.updateUser({ password });
-  if (error) throw new ApiError(authMessage(error.message));
+export async function changePassword(currentPassword: string, newPassword: string) {
+  if (newPassword.length < 12) throw new ApiError("Use at least 12 characters.");
+  try {
+    await authCall(neonAuth().changePassword({ currentPassword, newPassword, revokeOtherSessions: true }));
+  } catch (e) {
+    // The client reports a wrong current password the same way as a failed sign-in.
+    if (e instanceof ApiError && /password is wrong/.test(e.message)) throw new ApiError("Your current password is wrong.", e.status);
+    throw e;
+  }
 }
 
-export async function setGoogleConnected(on: boolean) {
-  const sb = supabase();
-  if (on) {
-    const { error } = await sb.auth.linkIdentity({ provider: "google", options: { redirectTo: `${window.location.origin}/account` } });
-    if (error) throw new ApiError(/manual linking|not enabled|unsupported provider/i.test(error.message) ? "Google sign-in isn't set up yet." : error.message);
-    return;
-  }
-  const { data } = await sb.auth.getUserIdentities();
-  const g = data?.identities.find((i) => i.provider === "google");
-  if (g) {
-    const { error } = await sb.auth.unlinkIdentity(g);
-    if (error) throw new ApiError(error.message);
-  }
-  await refreshMe();
-}
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
+/** The backend builds the zip in the background; the finished link lasts a minute. */
 export async function exportData() {
-  const blob = await http<Blob>("/me/export");
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "proofed-export.zip";
-  a.click();
-  URL.revokeObjectURL(a.href);
+  const { id } = await http<{ id: string }>("/me/export", { method: "POST" });
+  for (let i = 0; i < 150; i++) {
+    const e = await http<{ status: string; error: string | null; url: string | null }>(`/me/export/${id}`);
+    if (e.status === "failed") throw new ApiError(e.error || "Couldn't build the export. Try again.");
+    if (e.url) {
+      window.location.assign(e.url); // sent as an attachment, so the page stays open
+      return;
+    }
+    await wait(2000);
+  }
+  throw new ApiError("The export is taking longer than usual. Try again in a few minutes.");
 }
 
 export async function deleteAccount() {
   await http("/me", { method: "DELETE" });
-  await signOut();
+  // The sign-in itself is gone by now, so Neon may answer this with an error.
+  await signOut().catch(() => {
+    forgetToken();
+    resetStore();
+  });
 }
 
 /* ---------- collections and documents ---------- */
@@ -252,16 +259,52 @@ export interface UploadResult {
   duplicate?: boolean;
 }
 
-/** Uploads files; the server checks limits, stores them and queues ingestion. */
+interface UploadForm {
+  url: string;
+  fields: Record<string, string>;
+}
+
+async function sha256(file: File): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sendToS3(form: UploadForm, file: File) {
+  const body = new FormData();
+  Object.entries(form.fields).forEach(([k, v]) => body.append(k, v));
+  body.append("file", file); // S3 ignores anything after the file
+  const res = await fetch(form.url, { method: "POST", body });
+  if (!res.ok) throw new Error(`S3 answered ${res.status}`);
+}
+
+/** Uploads files straight to S3. The API checks limits first and queues ingestion after. */
 export async function uploadFiles(files: File[], opts: { tags?: string[]; docKind?: string } = {}): Promise<UploadResult[]> {
-  const form = new FormData();
-  files.forEach((f) => form.append("files", f, f.name));
-  form.append("tags", (opts.tags || []).join(","));
-  form.append("doc_kind", opts.docKind || "");
-  const r = await http<{ results: UploadResult[] }>("/documents", { method: "POST", body: form });
-  update((d) => ({ ...d, setup: { ...d.setup, uploaded: true } }));
+  const list = [];
+  for (const f of files) list.push({ name: f.name, size: f.size, sha256: await sha256(f) });
+  const r = await http<{ results: (UploadResult & { upload?: UploadForm })[] }>("/documents/uploads", {
+    method: "POST",
+    json: { files: list, tags: opts.tags || [], doc_kind: opts.docKind || "" },
+  });
+  await refreshDocs();
+  const results = await Promise.all(
+    r.results.map(async ({ upload, ...result }, i): Promise<UploadResult> => {
+      if (!upload) return result;
+      try {
+        await sendToS3(upload, files[i]);
+        await http(`/documents/${result.id}/uploaded`, { method: "POST" });
+        return result;
+      } catch {
+        await http("/documents/delete", { method: "POST", json: { ids: [result.id] } }).catch(() => {});
+        return { name: result.name, error: "upload failed; try again" };
+      }
+    }),
+  );
+  const sent = results.filter((x) => !x.error).length;
+  if (sent) update((d) => ({ ...d, setup: { ...d.setup, uploaded: true } }));
   await Promise.all([refreshDocs(), refreshUsage()]);
-  return r.results;
+  const lost = r.results.filter((x, i) => x.upload && results[i].error).length;
+  if (lost && !sent) throw new ApiError("Upload failed. Check your connection and try again.");
+  return results;
 }
 
 export async function deleteDocs(ids: string[]) {

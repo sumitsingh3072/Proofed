@@ -1,7 +1,5 @@
 "use client";
 
-import { supabase } from "./supabase";
-
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
 
 export class ApiError extends Error {
@@ -13,14 +11,10 @@ export class ApiError extends Error {
   }
 }
 
-async function token(): Promise<string | null> {
-  const { data } = await supabase().auth.getSession();
-  return data.session?.access_token ?? null;
-}
-
 /** Calls the FastAPI backend with the signed-in user's access token. */
 export async function http<T = unknown>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
-  const t = await token();
+  const { apiToken } = await import("./authClient");
+  const t = await apiToken();
   const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
   if (t) headers.Authorization = `Bearer ${t}`;
   let body = init.body;

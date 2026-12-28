@@ -61,7 +61,7 @@ export default function VerifyPage() {
       <div>
         <h1 className="font-display text-[clamp(34px,4vw,46px)] font-light leading-[1.05] tracking-[-0.025em]">Check your inbox</h1>
         <p className="mt-3 text-ink2">
-          We sent a 6-digit code to <strong className="font-semibold text-ink">{email || "your email"}</strong>. It expires in 10 minutes.
+          We sent a 6-digit code to <strong className="font-semibold text-ink">{email || "your email"}</strong>. It expires in 5 minutes.
         </p>
       </div>
       <form onSubmit={submit} className="flex flex-col gap-4">

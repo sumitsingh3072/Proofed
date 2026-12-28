@@ -22,7 +22,7 @@ import type {
  * Screens read with useDb(select).
  */
 export interface DB {
-  /** Supabase session checked once on load. */
+  /** The sign-in session was checked once on load. */
   authChecked: boolean;
   loaded: boolean;
   user: User | null;
@@ -121,7 +121,7 @@ export function useDb<T>(select: (d: DB) => T): T {
   );
 }
 
-/** True once the Supabase session has been checked (and, when signed in, the account loaded). */
+/** True once the session has been checked (and, when signed in, the account loaded). */
 export function useHydrated(): boolean {
   return useDb((d) => d.authChecked);
 }

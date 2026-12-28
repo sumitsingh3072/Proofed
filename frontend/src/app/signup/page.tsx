@@ -42,8 +42,13 @@ export default function SignupPage() {
 
   async function google() {
     setBusy("google");
-    await signInWithGoogle();
-    router.push("/onboarding/collection");
+    setError(null);
+    try {
+      await signInWithGoogle(); // redirects to Google; the session loads on return
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Couldn't start Google sign-in.");
+      setBusy(null);
+    }
   }
 
   return (

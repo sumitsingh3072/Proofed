@@ -3,7 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { Button, cx, Field, H2, PageHeader } from "@/components/ui";
-import { deleteAccount, exportData, setGoogleConnected, signOut, updateAccount } from "@/lib/api";
+import { ApiError, changePassword, deleteAccount, exportData, signOut, updateName } from "@/lib/api";
 import { useDb } from "@/lib/store";
 
 export function Account() {
@@ -15,11 +15,11 @@ export function Account() {
   const runs = useDb((d) => d.runs);
   const asked = useDb((d) => d.questionsToday);
   const [name, setName] = useState(user.name);
-  const [email, setEmail] = useState(user.email);
   const [saved, setSaved] = useState(false);
   const [confirm, setConfirm] = useState("");
   const [deleting, setDeleting] = useState(false);
-  const [pw, setPw] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [dataError, setDataError] = useState<string | null>(null);
 
   const mb = useMemo(() => docs.reduce((s, d) => s + (d.status === "failed" ? 0 : d.sizeMb), 0), [docs]);
   const secs = useMemo(() => docs.reduce((s, d) => s + (d.sections || 0), 0), [docs]);
@@ -58,29 +58,17 @@ export function Account() {
         <section className="flex flex-col gap-4 border border-line bg-panel p-5">
           <H2>Profile</H2>
           <Field label="Name" value={name} onChange={(e) => setName(e.target.value)} />
-          <Field label="Email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
-          <div className="border-t border-line">
-            <div className="flex items-center gap-3 border-b border-line py-3 text-sm">
-              <span className="flex-1">Password</span>
-              <span className="text-[13px] text-muted">{pw ? "Reset link sent to your email" : `Changed ${user.passwordChangedAt}`}</span>
-              <Button size="sm" disabled={pw} onClick={() => setPw(true)}>
-                Change
-              </Button>
-            </div>
-            <div className="flex items-center gap-3 py-3 text-sm">
-              <span className="flex-1">Google sign-in</span>
-              <span className={cx("text-[13px]", user.googleConnected ? "text-lime" : "text-muted")}>{user.googleConnected ? "Connected" : "Not connected"}</span>
-              <Button size="sm" onClick={() => setGoogleConnected(!user.googleConnected)}>
-                {user.googleConnected ? "Disconnect" : "Connect"}
-              </Button>
-            </div>
+          <div className="flex flex-col gap-1.5 text-sm text-ink2">
+            Email
+            <span className="text-ink">{user.email}</span>
           </div>
+          <PasswordForm />
           <div className="flex flex-wrap items-center gap-3">
             <Button
               variant="primary"
-              disabled={name === user.name && email === user.email}
+              disabled={name.trim() === user.name}
               onClick={async () => {
-                await updateAccount(name.trim(), email.trim());
+                await updateName(name.trim());
                 setSaved(true);
                 setTimeout(() => setSaved(false), 2000);
               }}
@@ -108,10 +96,29 @@ export function Account() {
           <H2>Your data</H2>
           <div className="flex flex-col gap-2 border-t border-line pt-4">
             <strong className="font-medium">Export everything</strong>
-            <span className="text-sm text-ink2">Document list, chats with citations and eval results, as one JSON file. With the backend, the original files come as a zip by email.</span>
-            <Button className="self-start" onClick={exportData}>
-              Download export
+            <span className="text-sm text-ink2">One zip with your original files, chats with citations, golden set and eval results.</span>
+            <Button
+              className="self-start"
+              disabled={exporting}
+              onClick={async () => {
+                setExporting(true);
+                setDataError(null);
+                try {
+                  await exportData();
+                } catch (e) {
+                  setDataError(e instanceof ApiError ? e.message : "Couldn't build the export. Try again.");
+                } finally {
+                  setExporting(false);
+                }
+              }}
+            >
+              {exporting ? "Preparing…" : "Download export"}
             </Button>
+            {dataError && (
+              <span role="alert" className="text-sm text-bad">
+                {dataError}
+              </span>
+            )}
           </div>
           <div className="flex flex-col gap-2 border-t border-line pt-4">
             <strong className="font-medium text-bad">Delete account</strong>
@@ -128,8 +135,14 @@ export function Account() {
               disabled={confirm !== "DELETE" || deleting}
               onClick={async () => {
                 setDeleting(true);
-                await deleteAccount();
-                router.push("/signup");
+                setDataError(null);
+                try {
+                  await deleteAccount();
+                  router.push("/signup");
+                } catch (e) {
+                  setDataError(e instanceof ApiError ? e.message : "Couldn't delete the account. Try again.");
+                  setDeleting(false);
+                }
               }}
             >
               {deleting ? "Deleting…" : "Delete my account"}
@@ -138,5 +151,48 @@ export function Account() {
         </section>
       </div>
     </main>
+  );
+}
+
+function PasswordForm() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setDone(false);
+    try {
+      await changePassword(current, next);
+      setCurrent("");
+      setNext("");
+      setDone(true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Couldn't change the password. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="flex flex-col gap-3 border-t border-line pt-4">
+      <Field label="Current password" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+      <Field label="New password" type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} error={error} />
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="submit" size="sm" disabled={busy || !current || !next}>
+          {busy ? "Changing…" : "Change password"}
+        </Button>
+        {done && (
+          <span role="status" className="text-sm text-lime">
+            Password changed. Other devices are signed out.
+          </span>
+        )}
+      </div>
+      <p className="text-[13px] text-muted">Signed up with Google? Sign out and use “Forgot password?” to add a password.</p>
+    </form>
   );
 }

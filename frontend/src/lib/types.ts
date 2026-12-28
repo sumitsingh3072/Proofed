@@ -10,8 +10,6 @@ export interface User {
   name: string;
   verified: boolean;
   isAdmin: boolean;
-  googleConnected: boolean;
-  passwordChangedAt: string;
 }
 
 export interface Collection {

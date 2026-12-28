@@ -28,7 +28,7 @@ export default function UploadStep() {
     setBusy(true);
     try {
       const results: UploadResult[] = await uploadFiles(await files);
-      setNotes(results.filter((r) => r.duplicate).map((r) => `${r.name}: ${r.error}.`));
+      setNotes(results.filter((r) => r.duplicate || !r.id).map((r) => `${r.name}: ${r.error}.`));
     } catch (e) {
       setNotes([e instanceof ApiError ? e.message : "Upload failed. Try again."]);
     } finally {

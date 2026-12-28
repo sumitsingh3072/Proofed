@@ -164,7 +164,14 @@ export function UploadModal({ onClose }: { onClose: () => void }) {
               setBusy(true);
               setError(null);
               try {
-                await uploadFiles(good, { tags: tags.split(",").map((t) => t.trim()).filter(Boolean), docKind: docType });
+                const results = await uploadFiles(good, { tags: tags.split(",").map((t) => t.trim()).filter(Boolean), docKind: docType });
+                const failed = results.filter((r) => r.error);
+                if (failed.length) {
+                  setStaged([]);
+                  setError(failed.map((r) => `${r.name}: ${r.error}.`).join(" "));
+                  setBusy(false);
+                  return;
+                }
                 onClose();
               } catch (e) {
                 setError(e instanceof ApiError ? e.message : "Upload failed. Try again.");
