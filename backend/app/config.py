@@ -2,6 +2,7 @@
 
 import os
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -9,13 +10,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=os.environ.get("PROOFED_ENV_FILE", ".env"), extra="ignore")
 
-    # Supabase
-    supabase_url: str = ""
-    supabase_anon_key: str = ""
-    supabase_service_role_key: str = ""  # admin routes and tests only
-    supabase_jwks_url: str = ""  # defaults to <SUPABASE_URL>/auth/v1/.well-known/jwks.json
-    supabase_jwt_secret: str = ""  # only for projects still on the legacy HS256 secret
+    # Neon
     database_url: str = ""
+    neon_auth_base_url: str = ""  # https://<endpoint>.neonauth.<region>.aws.neon.tech/<db>/auth
+    admin_emails: str = ""  # comma-separated; these verified accounts see /admin
+
+    # AWS. The access key is for running on your own machine; on Lambda the function's role is used.
+    aws_region: str = "ap-southeast-1"
+    aws_access_key_id: str = ""
+    aws_secret_access_key: str = ""
+    s3_bucket: str = ""
+    sqs_queue_url: str = ""
 
     # LLM
     gemini_api_key: str = ""
@@ -39,22 +44,28 @@ class Settings(BaseSettings):
     langfuse_host: str = "https://cloud.langfuse.com"
 
     # App
-    admin_require_mfa: bool = False
     secrets_encryption_key: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
-    run_ingest_worker: bool = True
     commit_sha: str = "local"
-    mailpit_url: str = ""  # local stack only, read by tests
 
     @property
     def jwks_url(self) -> str:
-        if self.supabase_jwks_url:
-            return self.supabase_jwks_url
-        return f"{self.supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json" if self.supabase_url else ""
+        return f"{self.neon_auth_base_url.rstrip('/')}/.well-known/jwks.json" if self.neon_auth_base_url else ""
 
     @property
     def issuer(self) -> str:
-        return f"{self.supabase_url.rstrip('/')}/auth/v1" if self.supabase_url else ""
+        """Neon Auth signs tokens with iss and aud set to the origin of the Auth URL."""
+        u = urlsplit(self.neon_auth_base_url)
+        return f"{u.scheme}://{u.netloc}" if u.netloc else ""
+
+    @property
+    def admins(self) -> set[str]:
+        return {e.strip().lower() for e in self.admin_emails.split(",") if e.strip()}
+
+    @property
+    def on_lambda(self) -> bool:
+        """Lambda freezes the process once a response is sent, so nothing may run after it."""
+        return bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
 
 
 @lru_cache

@@ -1,90 +1,102 @@
-"""Supabase Storage, called with the caller's own token so the bucket policy applies.
-Paths are always {user_id}/{document_id}/{filename} in the private bucket `documents`."""
+"""Files in the private S3 bucket.
+
+The database keeps only paths ({user_id}/{document_id}/{filename}), never the bucket
+name or a full URL. Browsers upload and download with links made on demand from the
+current bucket, and those links expire quickly."""
 
 from __future__ import annotations
 
+import os
+from functools import lru_cache
 from urllib.parse import quote
 
-import httpx
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
 
 from .config import get_settings
 
-BUCKET = "documents"
+UPLOAD_SECONDS = 600
+DOWNLOAD_SECONDS = 60
 
-# Files waiting for the in-process ingest worker, keyed by document id. The worker
-# runs without the user's token, so the upload hands it the bytes directly.
-_pending: dict[str, bytes] = {}
+
+def aws_client(service: str, **kwargs):
+    """On Lambda the function's role signs the calls; locally the access key from .env does."""
+    s = get_settings()
+    if s.aws_access_key_id and not s.on_lambda:
+        kwargs |= {"aws_access_key_id": s.aws_access_key_id, "aws_secret_access_key": s.aws_secret_access_key}
+    return boto3.client(service, region_name=s.aws_region, **kwargs)
+
+
+@lru_cache
+def _s3():
+    # The regional address matters: links to the global one are redirected, which breaks browser uploads.
+    endpoint = os.environ.get("AWS_ENDPOINT_URL") or f"https://s3.{get_settings().aws_region}.amazonaws.com"
+    return aws_client("s3", endpoint_url=endpoint, config=Config(signature_version="s3v4"))
+
+
+def _bucket() -> str:
+    name = get_settings().s3_bucket
+    if not name:
+        raise RuntimeError("S3_BUCKET is not set")
+    return name
 
 
 def object_path(user_id: str, document_id: str, filename: str) -> str:
     return f"{user_id}/{document_id}/{filename}"
 
 
-def _headers(token: str) -> dict[str, str]:
-    s = get_settings()
-    return {"Authorization": f"Bearer {token}", "apikey": s.supabase_anon_key}
+def export_path(user_id: str, export_id: str) -> str:
+    """Under exports/, which a bucket lifecycle rule empties after a day."""
+    return f"exports/{user_id}/{export_id}.zip"
 
 
-def _url(path: str) -> str:
-    return f"{get_settings().supabase_url.rstrip('/')}/storage/v1/{path}"
-
-
-def upload(token: str, path: str, data: bytes, content_type: str) -> None:
-    r = httpx.post(
-        _url(f"object/{BUCKET}/{quote(path)}"),
-        content=data,
-        headers={**_headers(token), "Content-Type": content_type or "application/octet-stream", "x-upsert": "true"},
-        timeout=60,
+def upload_form(path: str, max_bytes: int) -> dict:
+    """A form the browser can post one file to, straight to S3. S3 enforces the size."""
+    return _s3().generate_presigned_post(
+        _bucket(), path, Conditions=[["content-length-range", 1, max_bytes]], ExpiresIn=UPLOAD_SECONDS
     )
-    if r.status_code >= 300:
-        raise RuntimeError(f"storage upload failed ({r.status_code})")
 
 
-def download(token: str, path: str) -> bytes:
-    r = httpx.get(_url(f"object/authenticated/{BUCKET}/{quote(path)}"), headers=_headers(token), timeout=60)
-    if r.status_code >= 300:
-        raise RuntimeError(f"storage download failed ({r.status_code})")
-    return r.content
+def size(path: str) -> int | None:
+    """Size in bytes, or None when there is no such file."""
+    try:
+        return _s3().head_object(Bucket=_bucket(), Key=path)["ContentLength"]
+    except ClientError as e:
+        if e.response["ResponseMetadata"]["HTTPStatusCode"] == 404:
+            return None
+        raise
 
 
-def remove(token: str, paths: list[str]) -> None:
-    if not paths:
-        return
-    r = httpx.request(
-        "DELETE", _url(f"object/{BUCKET}"), json={"prefixes": paths}, headers=_headers(token), timeout=60
-    )
-    if r.status_code >= 300:
-        raise RuntimeError(f"storage delete failed ({r.status_code})")
+def upload(path: str, data: bytes, content_type: str = "application/octet-stream") -> None:
+    _s3().put_object(Bucket=_bucket(), Key=path, Body=data, ContentType=content_type)
 
 
-def list_prefix(token: str, prefix: str) -> list[str]:
-    r = httpx.post(
-        _url(f"object/list/{BUCKET}"),
-        json={"prefix": prefix, "limit": 1000},
-        headers=_headers(token),
-        timeout=30,
-    )
-    if r.status_code >= 300:
-        raise RuntimeError(f"storage list failed ({r.status_code})")
-    return [item["name"] for item in r.json()]
+def download(path: str) -> bytes:
+    return _s3().get_object(Bucket=_bucket(), Key=path)["Body"].read()
 
 
-def signed_url(token: str, path: str, seconds: int = 60) -> str:
-    r = httpx.post(
-        _url(f"object/sign/{BUCKET}/{quote(path)}"), json={"expiresIn": seconds}, headers=_headers(token), timeout=30
-    )
-    if r.status_code >= 300:
-        raise RuntimeError(f"storage sign failed ({r.status_code})")
-    return f"{get_settings().supabase_url.rstrip('/')}/storage/v1{r.json()['signedURL']}"
+def remove(paths: list[str]) -> None:
+    for i in range(0, len(paths), 1000):
+        r = _s3().delete_objects(
+            Bucket=_bucket(), Delete={"Objects": [{"Key": p} for p in paths[i : i + 1000]], "Quiet": True}
+        )
+        if r.get("Errors"):
+            raise RuntimeError(f"could not delete {len(r['Errors'])} files")
 
 
-def hand_to_worker(document_id: str, data: bytes) -> None:
-    _pending[document_id] = data
+def list_prefix(prefix: str) -> list[str]:
+    pages = _s3().get_paginator("list_objects_v2").paginate(Bucket=_bucket(), Prefix=prefix)
+    return [o["Key"] for page in pages for o in page.get("Contents", [])]
 
 
-def take_for_worker(document_id: str) -> bytes | None:
-    return _pending.pop(document_id, None)
+def remove_user(user_id: str) -> None:
+    """Everything the account ever stored, including half-finished uploads and exports."""
+    remove(list_prefix(f"{user_id}/") + list_prefix(f"exports/{user_id}/"))
 
 
-def peek_for_worker(document_id: str) -> bytes | None:
-    return _pending.get(document_id)
+def signed_url(path: str, seconds: int = DOWNLOAD_SECONDS, download_as: str | None = None) -> str:
+    params = {"Bucket": _bucket(), "Key": path}
+    if download_as:
+        params["ResponseContentDisposition"] = f"attachment; filename*=UTF-8''{quote(download_as)}"
+    return _s3().generate_presigned_url("get_object", Params=params, ExpiresIn=seconds)

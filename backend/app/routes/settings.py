@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from .. import llm, usersettings
 from ..auth import Caller, current_user, hash_api_key
 from ..retrieval.search import playground
-from .common import conn_for, relative_day, writable
+from .common import UserConn, relative_day, writable
 
 router = APIRouter()
 
@@ -25,7 +25,7 @@ def keys_out(conn: Connection) -> list[dict]:
 
 
 @router.get("/settings")
-def get_settings_(conn: Connection = Depends(conn_for)):
+def get_settings_(conn: Connection = UserConn):
     last4 = usersettings.gemini_key_last4(conn)
     return {
         "profile": usersettings.profile(conn),
@@ -37,7 +37,7 @@ def get_settings_(conn: Connection = Depends(conn_for)):
 
 
 @router.put("/settings/profile")
-def put_profile(body: dict, _: Caller = Depends(writable), conn: Connection = Depends(conn_for)):
+def put_profile(body: dict, _: Caller = Depends(writable), conn: Connection = UserConn):
     p = body
     if not 100 <= int(p.get("sectionTokens", 400)) <= 1200:
         raise HTTPException(400, "Section size must be 100 to 1,200 tokens")
@@ -49,7 +49,7 @@ def put_profile(body: dict, _: Caller = Depends(writable), conn: Connection = De
 
 
 @router.put("/settings/thresholds")
-def put_thresholds(body: dict, _: Caller = Depends(writable), conn: Connection = Depends(conn_for)):
+def put_thresholds(body: dict, _: Caller = Depends(writable), conn: Connection = UserConn):
     return usersettings.save_thresholds(conn, body)
 
 
@@ -58,7 +58,7 @@ class KeyIn(BaseModel):
 
 
 @router.put("/settings/gemini-key")
-def put_gemini_key(body: KeyIn, _: Caller = Depends(writable), conn: Connection = Depends(conn_for)):
+def put_gemini_key(body: KeyIn, _: Caller = Depends(writable), conn: Connection = UserConn):
     k = body.key.strip()
     if not k:
         usersettings.clear_gemini_key(conn)
@@ -73,7 +73,7 @@ class ApiKeyIn(BaseModel):
 
 
 @router.post("/settings/api-keys")
-def create_api_key(body: ApiKeyIn, _: Caller = Depends(writable), conn: Connection = Depends(conn_for)):
+def create_api_key(body: ApiKeyIn, _: Caller = Depends(writable), conn: Connection = UserConn):
     secret = "pf_live_" + secrets.token_urlsafe(24)
     name = body.name.strip()[:60] or "API key"
     conn.execute("insert into api_keys (name, prefix, key_hash) values (%s, %s, %s)",
@@ -82,7 +82,7 @@ def create_api_key(body: ApiKeyIn, _: Caller = Depends(writable), conn: Connecti
 
 
 @router.delete("/settings/api-keys/{kid}")
-def revoke_api_key(kid: str, conn: Connection = Depends(conn_for)):
+def revoke_api_key(kid: str, conn: Connection = UserConn):
     try:
         uuid.UUID(kid)
     except ValueError as e:
@@ -97,7 +97,7 @@ class PlaygroundIn(BaseModel):
 
 
 @router.post("/playground")
-def run_playground(body: PlaygroundIn, _: Caller = Depends(current_user), conn: Connection = Depends(conn_for)):
+def run_playground(body: PlaygroundIn, _: Caller = Depends(current_user), conn: Connection = UserConn):
     if not body.query.strip():
         raise HTTPException(400, "Type a query")
     prof = {**usersettings.profile(conn), **(body.profile or {})}

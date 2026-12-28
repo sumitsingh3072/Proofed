@@ -38,6 +38,7 @@ class HashEmbedder:
         return out
 
 
+# Batches pad every text to the longest one. On a small CPU, one at a time is about 2.5x faster.
 class FastEmbedder:
     def __init__(self, name: str, cache: str):
         from fastembed import TextEmbedding
@@ -45,7 +46,7 @@ class FastEmbedder:
         self.model = TextEmbedding(model_name=name, cache_dir=cache, threads=get_settings().model_threads or None)
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        return [v.tolist() for v in self.model.embed(texts, batch_size=32)]
+        return [v.tolist() for v in self.model.embed(texts, batch_size=1)]
 
     def embed_query(self, text: str) -> list[float]:
         return next(iter(self.model.query_embed(text))).tolist()
@@ -69,7 +70,7 @@ class CrossEncoderReranker:
         self.model = TextCrossEncoder(model_name=name, cache_dir=cache, threads=get_settings().model_threads or None)
 
     def score(self, query: str, docs: list[str]) -> list[float]:
-        raw = list(self.model.rerank(query, docs, batch_size=16))
+        raw = list(self.model.rerank(query, docs, batch_size=1))
         return [1.0 / (1.0 + math.exp(-x)) for x in raw]  # logits to 0..1
 
 

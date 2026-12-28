@@ -1,0 +1,7 @@
+# Only what the image needs, so .env files can never end up in it.
+*
+!pyproject.toml
+!uv.lock
+!app
+!migrations
+**/__pycache__

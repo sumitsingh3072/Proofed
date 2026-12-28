@@ -1,19 +1,19 @@
-"""In-process ingest worker (Render Free has no background workers).
+"""Ingests one document: parse, split, embed, then look for older versions of it.
 
-A daemon thread claims jobs with `for update skip locked`, so several API
-processes could share the table safely. Each job runs as its owner (RLS applies).
-Parse errors fail at once with the reason; other errors retry up to 3 times."""
+Each job runs as its owner (RLS applies). Parse errors fail at once with the reason;
+other errors are tried up to 3 times. A job row can be claimed by one worker only, so
+a message that SQS delivers twice does no harm."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
-import threading
 import time
 
 from psycopg.types.json import Jsonb
 
-from .. import models, storage, usersettings
-from ..db import owner_claims, service_conn, user_conn
+from .. import models, queue, storage, usersettings
+from ..db import service_conn, user_conn
 from ..retrieval.search import passage_text
 from . import dates, versions
 from .chunk import chunk_blocks
@@ -21,31 +21,32 @@ from .parse import ParseError, parse
 
 log = logging.getLogger("proofed.ingest")
 MAX_ATTEMPTS = 3
-_stop = threading.Event()
-_thread: threading.Thread | None = None
-_wake = threading.Event()
 
 
-def claim() -> dict | None:
+def claim(doc_id: str) -> dict | None:
+    """The document's waiting job. A job still marked running after 15 minutes belongs to a
+    worker that died: that is Lambda's longest run, and SQS redelivers after 16."""
     with service_conn() as conn:
         return conn.execute(
             """
             update ingest_jobs set status = 'running', attempts = attempts + 1, locked_at = now(), updated_at = now()
             where id = (
               select id from ingest_jobs
-              where status = 'queued' or (status = 'running' and locked_at < now() - interval '10 minutes')
+              where document_id = %s
+                and (status = 'queued' or (status = 'running' and locked_at < now() - interval '15 minutes'))
               order by created_at
               for update skip locked
               limit 1
             )
             returning id, owner_id, document_id, attempts
-            """
+            """,
+            (doc_id,),
         ).fetchone()
 
 
 def _set_doc(owner: str, doc_id: str, **fields) -> None:
     cols = ", ".join(f"{k} = %s" for k in fields)
-    with user_conn(owner_claims(owner)) as conn:
+    with user_conn(owner) as conn:
         conn.execute(f"update documents set {cols} where id = %s", (*fields.values(), doc_id))
 
 
@@ -58,9 +59,8 @@ def _finish_job(job_id: str, status: str, error: str | None = None) -> None:
 
 def process(job: dict) -> None:
     owner, doc_id = str(job["owner_id"]), str(job["document_id"])
-    claims = owner_claims(owner)
     t0 = time.monotonic()
-    with user_conn(claims) as conn:
+    with user_conn(owner) as conn:
         doc = conn.execute(
             "select d.*, coalesce(c.preset, 'mix') as preset from documents d "
             "left join collections c on c.id = d.collection_id where d.id = %s",
@@ -71,9 +71,9 @@ def process(job: dict) -> None:
     if not doc:
         _finish_job(str(job["id"]), "failed", "document deleted")
         return
-    data = storage.peek_for_worker(doc_id)
-    if data is None:
-        raise ParseError("upload was interrupted; upload the file again")
+    data = storage.download(doc["storage_path"])
+    if hashlib.sha256(data).hexdigest() != doc["sha256"]:
+        raise ParseError("the file changed during upload; upload it again")
 
     _set_doc(owner, doc_id, status="parsing", progress=10, error=None)
     blocks, pages = parse(doc["type"], data)
@@ -88,7 +88,7 @@ def process(job: dict) -> None:
     )
     if not chunks:
         raise ParseError("no text found")
-    with user_conn(claims) as conn:
+    with user_conn(owner) as conn:
         used = conn.execute("select count(*) as n from chunks where document_id <> %s", (doc_id,)).fetchone()["n"]
     from .. import limits
 
@@ -108,7 +108,7 @@ def process(job: dict) -> None:
     full_text = "\n".join(b.text for b in blocks)
     doc_date, date_source = dates.extract(full_text, doc["filename"], api_key)
 
-    with user_conn(claims) as conn:
+    with user_conn(owner) as conn:
         conn.execute("delete from chunks where document_id = %s", (doc_id,))
         with conn.cursor() as cur:
             cur.executemany(
@@ -133,7 +133,6 @@ def process(job: dict) -> None:
                 doc_id,
             ),
         )
-    storage.take_for_worker(doc_id)
     detect_versions(owner, doc_id, api_key)
 
 
@@ -151,8 +150,7 @@ def _fingerprint(conn, doc_id: str) -> dict | None:
 
 
 def detect_versions(owner: str, doc_id: str, api_key: str | None) -> None:
-    claims = owner_claims(owner)
-    with user_conn(claims) as conn:
+    with user_conn(owner) as conn:
         new = _fingerprint(conn, doc_id)
         others_ids = [
             str(r["id"])
@@ -169,7 +167,7 @@ def detect_versions(owner: str, doc_id: str, api_key: str | None) -> None:
         if relation == "unrelated" or conf < versions.SUGGEST:
             continue
         status = "linked" if conf >= versions.AUTO_LINK else "suggested"
-        with user_conn(claims) as conn:
+        with user_conn(owner) as conn:
             conn.execute(
                 "insert into version_links (old_doc_id, new_doc_id, relation, confidence, status) values (%s, %s, %s, %s, %s) "
                 "on conflict (old_doc_id, new_doc_id) do nothing",
@@ -191,56 +189,34 @@ def link_documents(conn, old_id: str, new_id: str) -> None:
                  (old_id, new_id))
 
 
-def run_one() -> bool:
-    job = claim()
+def run(owner: str, doc_id: str) -> None:
+    job = claim(doc_id)
     if not job:
-        return False
-    owner, doc_id = str(job["owner_id"]), str(job["document_id"])
+        return  # already done, being worked on, or deleted
+    job_id = str(job["id"])
+
+    def fail(reason: str) -> None:
+        _set_doc(owner, doc_id, status="failed", error=reason, progress=0)
+        _finish_job(job_id, "failed", reason)
+
+    if job["attempts"] > MAX_ATTEMPTS:  # earlier workers were killed before they could report
+        fail("processing ran out of time or memory; try a smaller file")
+        return
     try:
         process(job)
-        _finish_job(str(job["id"]), "done")
+        _finish_job(job_id, "done")
     except ParseError as e:
-        reason = str(e)
-        _set_doc(owner, doc_id, status="failed", error=reason, progress=0)
-        storage.take_for_worker(doc_id)
-        _finish_job(str(job["id"]), "failed", reason)
+        fail(str(e))
     except Exception as e:
         log.exception("ingest failed for %s", doc_id)
         if job["attempts"] >= MAX_ATTEMPTS:
-            reason = f"processing error ({type(e).__name__}) after {MAX_ATTEMPTS} tries"
-            _set_doc(owner, doc_id, status="failed", error=reason, progress=0)
-            storage.take_for_worker(doc_id)
-            _finish_job(str(job["id"]), "failed", reason)
+            fail(f"processing error ({type(e).__name__}) after {MAX_ATTEMPTS} tries")
         else:
-            _finish_job(str(job["id"]), "queued", str(e)[:300])
-    return True
+            _finish_job(job_id, "queued", str(e)[:300])
+            queue.send("ingest", owner, doc_id, delay=10 * job["attempts"])
 
 
-def wake() -> None:
-    _wake.set()
-
-
-def _loop() -> None:
-    while not _stop.is_set():
-        try:
-            worked = run_one()
-        except Exception:
-            log.exception("ingest loop error")
-            worked = False
-        if not worked:
-            _wake.wait(2.0)
-            _wake.clear()
-
-
-def start() -> None:
-    global _thread
-    if _thread and _thread.is_alive():
-        return
-    _stop.clear()
-    _thread = threading.Thread(target=_loop, name="ingest-worker", daemon=True)
-    _thread.start()
-
-
-def stop() -> None:
-    _stop.set()
-    _wake.set()
+def enqueue(conn, doc_id: str) -> None:
+    """Writes the job row. The caller commits, then calls queue.send("ingest", ...)."""
+    conn.execute("update documents set status = 'queued', progress = 0, error = null where id = %s", (doc_id,))
+    conn.execute("insert into ingest_jobs (owner_id, document_id) select owner_id, id from documents where id = %s", (doc_id,))

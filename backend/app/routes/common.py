@@ -13,8 +13,13 @@ from ..db import service_conn, user_conn
 
 
 def conn_for(caller: Caller = Depends(current_user)) -> Iterator[Connection]:
-    with user_conn(caller.claims) as conn:
+    with user_conn(caller.user_id) as conn:
         yield conn
+
+
+# scope="function": the transaction commits before the response is sent, so a failed commit
+# is an error to the browser and the next request always sees this one's changes.
+UserConn = Depends(conn_for, scope="function")
 
 
 def app_flags() -> dict:
@@ -79,6 +84,9 @@ def doc_out(r: dict, superseded_by: dict[str, str] | None = None) -> dict:
 
 
 def list_docs(conn: Connection) -> list[dict]:
+    # Upload links last 10 minutes; a file still "uploading" after 15 never arrived.
+    conn.execute("update documents set status = 'failed', error = 'upload was interrupted; upload the file again' "
+                 "where status = 'uploading' and created_at < now() - interval '15 minutes'")
     rows = conn.execute("select * from documents order by created_at desc").fetchall()
     sup = {str(r["supersedes_id"]): str(r["id"]) for r in rows if r["supersedes_id"]}
     return [doc_out(r, sup) for r in rows]

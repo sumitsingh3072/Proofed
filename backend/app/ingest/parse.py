@@ -68,7 +68,8 @@ def parse_pdf(data: bytes) -> tuple[list[Block], int]:
         page = doc[pno]
         table_rects = []
         try:
-            for t in page.find_tables().tables:
+            # use_layout=False: the default runs an AI model on every page, about 2 s each on Lambda.
+            for t in page.find_tables(use_layout=False).tables:
                 rows = t.extract()
                 if len(rows) >= 2 and len(rows[0]) >= 2:
                     text = "\n".join(" | ".join((c or "").strip() for c in r) for r in rows)

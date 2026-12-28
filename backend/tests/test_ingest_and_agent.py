@@ -4,7 +4,7 @@ import time
 
 from app.db import user_conn
 
-from .conftest import FIXTURES, upload, wait_ready
+from .conftest import FIXTURES, upload, upload_bytes, wait_ready
 
 
 def by_name(docs):
@@ -40,7 +40,7 @@ def test_fixtures_ingest_to_ready_with_expected_sections(client, corpus_user):
 def test_oversize_duplicate_and_scanned(client, make_user):
     u = make_user()
     big = b"%PDF-1.4\n" + b"0" * (11 * 1024 * 1024)
-    r = client.post("/documents", headers=u.h, files=[("files", ("big.pdf", big))]).json()
+    r = upload_bytes(client, u, {"big.pdf": big})
     assert r["results"][0]["error"] == "over the 10 MB limit"
     upload(client, u, "Halcyon Analytics order form.docx")
     dup = upload(client, u, "Halcyon Analytics order form.docx")
@@ -50,7 +50,7 @@ def test_oversize_duplicate_and_scanned(client, make_user):
     assert docs["Scanned letter"]["status"] == "failed"
     assert "no text layer" in docs["Scanned letter"]["error"]
     assert docs["big"]["status"] == "failed"
-    r = client.post("/documents", headers=u.h, files=[("files", ("notes.txt", b"hello"))]).json()
+    r = upload_bytes(client, u, {"notes.txt": b"hello"})
     assert "not a supported type" in r["results"][0]["error"]
 
 
@@ -61,7 +61,7 @@ def test_northwind_notice_cites_12_2_on_page_14(client, corpus_user):
     assert any(c["docName"] == "Northwind Cloud MSA" and c["where"] == "section 12.2" and c["page"] == 14 for c in cites), cites
     assert "90" in answer_text(m) or "ninety" in answer_text(m).lower()
     # Rule: every citation is a chunk retrieved for this answer and exists for this user.
-    with user_conn({"sub": corpus_user.id, "role": "authenticated", "aud": "authenticated"}) as c:
+    with user_conn(corpus_user.id) as c:
         for cit in cites:
             assert c.execute("select 1 from chunks where id = %s", (cit["sectionId"],)).fetchone()
     nums = {p["n"] for para in m["paragraphs"] for p in para if p["kind"] == "cite"}
@@ -112,7 +112,7 @@ def test_user_b_never_retrieves_user_a_chunks(client, corpus_user, make_user):
     assert not any(c["docId"] in a_docs for c in m["citations"])
     r = client.post("/playground", headers=b.h, json={"query": "Northwind ninety days notice non-renewal"}).json()
     ids = {row["id"] for col in r.values() for row in col}
-    with user_conn({"sub": corpus_user.id, "role": "authenticated", "aud": "authenticated"}) as c:
+    with user_conn(corpus_user.id) as c:
         a_chunks = {str(x["id"]) for x in c.execute("select id from chunks").fetchall()}
     assert not ids & a_chunks
 

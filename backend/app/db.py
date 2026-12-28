@@ -1,14 +1,16 @@
 """Postgres access.
 
-`user_conn` runs every statement as the caller: it switches to the `authenticated`
-role and sets `request.jwt.claims`, so `auth.uid()` and RLS apply exactly as they
-do for Supabase's own APIs. `service_conn` keeps the connecting role and is used
-only by the admin module (aggregates), the ingest job claimer and API-key lookup.
+`user_conn` runs every statement as one user: it switches to the restricted
+`proofed_app` role and sets `app.user_id` for the transaction, so row level security
+applies. `service_conn` keeps the connecting role and is used only for accounts, app
+settings, the admin module, job claiming and API-key lookup.
+
+Both settings are transaction-local, which is what Neon's pooled connection string
+(PgBouncer in transaction mode) needs.
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -24,12 +26,14 @@ _pool: ConnectionPool | None = None
 def pool() -> ConnectionPool:
     global _pool
     if _pool is None:
-        url = get_settings().database_url
-        if not url:
+        s = get_settings()
+        if not s.database_url:
             raise RuntimeError("DATABASE_URL is not set")
-        # prepare_threshold=None keeps it working behind Supabase's transaction pooler.
+        # Neon drops connections when it scales to zero, and Lambda freezes between
+        # requests, so each connection is checked before it is handed out.
         _pool = ConnectionPool(
-            url, min_size=1, max_size=10, open=True, kwargs={"autocommit": False, "prepare_threshold": None}
+            s.database_url, min_size=0, max_size=3 if s.on_lambda else 10, open=True, max_idle=120,
+            check=ConnectionPool.check_connection, kwargs={"autocommit": False, "prepare_threshold": None},
         )
     return _pool
 
@@ -42,13 +46,12 @@ def close_pool() -> None:
 
 
 @contextmanager
-def user_conn(claims: dict) -> Iterator[Connection]:
+def user_conn(user_id: str) -> Iterator[Connection]:
     with pool().connection() as conn:
         conn.row_factory = dict_row
         with conn.transaction():
-            conn.execute("set local role authenticated")
-            conn.execute("select set_config('request.jwt.claims', %s, true)", (json.dumps(claims),))
-            conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (claims["sub"],))
+            conn.execute("set local role proofed_app")
+            conn.execute("select set_config('app.user_id', %s, true)", (user_id,))
             yield conn
 
 
@@ -58,8 +61,3 @@ def service_conn() -> Iterator[Connection]:
         conn.row_factory = dict_row
         with conn.transaction():
             yield conn
-
-
-def owner_claims(user_id: str) -> dict:
-    """Claims for background work done on a user's behalf (ingest jobs, eval runs)."""
-    return {"sub": user_id, "role": "authenticated", "aud": "authenticated"}

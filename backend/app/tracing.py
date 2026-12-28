@@ -77,9 +77,12 @@ class Trace:
                     f"{s.langfuse_host.rstrip('/')}/api/public/ingestion",
                     json={"batch": batch},
                     auth=(s.langfuse_public_key, s.langfuse_secret_key),
-                    timeout=10,
+                    timeout=3 if s.on_lambda else 10,
                 )
             except Exception as e:  # tracing must never break answering
                 log.warning("langfuse send failed: %s", type(e).__name__)
 
-        threading.Thread(target=send, daemon=True).start()
+        if s.on_lambda:  # a thread would be frozen as soon as the response is sent
+            send()
+        else:
+            threading.Thread(target=send, daemon=True).start()

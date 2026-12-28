@@ -3,11 +3,14 @@
 import io
 import json
 import time
+import uuid
 import zipfile
+
+import httpx
 
 from app.db import service_conn
 
-from .conftest import upload, wait_ready
+from .conftest import make_token, upload, wait_ready
 
 ADMIN_GET = ["/admin/overview"]
 ADMIN_POST = ["/admin/users/00000000-0000-0000-0000-000000000000/suspend",
@@ -96,19 +99,27 @@ def test_read_only_mode_blocks_writes(client, make_user):
 
 
 def test_signups_paused_blocks_new_accounts(client, make_user):
-    import httpx
-
-    from app.config import get_settings
-
     admin = make_user(admin=True)
+    new = str(uuid.uuid4())
+    h = {"Authorization": f"Bearer {make_token(new, 'paused@proofed.test')}"}
     client.post("/admin/flags/signupsPaused", headers=admin.h, json={"value": True})
-    s = get_settings()
     try:
-        r = httpx.post(f"{s.supabase_url}/auth/v1/signup", headers={"apikey": s.supabase_anon_key},
-                       json={"email": "test+paused@proofed.test", "password": "Paused-pw-123456"})
-        assert r.status_code >= 400
+        r = client.get("/me", headers=h)
+        assert r.status_code == 403 and "paused" in r.json()["detail"]
+        assert client.get("/me", headers=admin.h).status_code == 200  # existing accounts carry on
     finally:
         client.post("/admin/flags/signupsPaused", headers=admin.h, json={"value": False})
+    assert client.get("/me", headers=h).status_code == 200
+
+
+def test_suspended_account_is_locked_out(client, make_user):
+    admin, u = make_user(admin=True), make_user()
+    secret = client.post("/settings/api-keys", headers=u.h, json={"name": "ci"}).json()["secret"]
+    client.post(f"/admin/users/{u.id}/suspend", headers=admin.h, json={"reason": "test"})
+    assert client.get("/me", headers=u.h).status_code == 403
+    assert client.get("/me", headers={"Authorization": f"Bearer {secret}"}).status_code == 401
+    client.post(f"/admin/users/{u.id}/restore", headers=admin.h, json={})
+    assert client.get("/me", headers=u.h).status_code == 200
 
 
 def test_export_contains_files_chats_and_evals(client, make_user):
@@ -121,9 +132,14 @@ def test_export_contains_files_chats_and_evals(client, make_user):
                                                "sources": ["Halcyon Analytics order form"]})
     client.post("/runs", headers=u.h, json={"change": "export test"})
     _wait_run(client, u)
-    r = client.get("/me/export", headers=u.h)
-    assert r.status_code == 200
-    z = zipfile.ZipFile(io.BytesIO(r.content))
+    eid = client.post("/me/export", headers=u.h).json()["id"]
+    end = time.time() + 30
+    while (e := client.get(f"/me/export/{eid}", headers=u.h).json())["status"] not in ("ready", "failed"):
+        assert time.time() < end, e
+        time.sleep(0.2)
+    assert e["status"] == "ready", e
+    assert client.get(f"/me/export/{eid}", headers=make_user().h).status_code == 404
+    z = zipfile.ZipFile(io.BytesIO(httpx.get(e["url"]).content))
     names = z.namelist()
     assert "files/Halcyon Analytics order form.docx" in names
     chats = json.loads(z.read("chats.json"))
@@ -150,15 +166,49 @@ def test_delete_account_leaves_nothing(client, make_user):
     wait_ready(client, u)
     sid = client.post("/sessions", headers=u.h, json={"title": "t"}).json()["id"]
     client.post(f"/sessions/{sid}/ask", headers=u.h, json={"question": "When are invoices due?"})
-    assert storage.list_prefix(u.token, u.id)
+    storage.upload(storage.export_path(u.id, "x"), b"zip")
+    assert len(storage.list_prefix(u.id)) == 2
     assert client.delete("/me", headers=u.h).status_code == 200
     with service_conn() as c:
         for t in ["profiles", "collections", "documents", "chunks", "ingest_jobs", "chat_sessions", "messages",
                   "usage_daily", "user_settings"]:
             assert c.execute(f"select count(*) as n from {t} where owner_id = %s", (u.id,)).fetchone()["n"] == 0, t
-        assert c.execute("select count(*) as n from auth.users where id = %s", (u.id,)).fetchone()["n"] == 0
-        objs = c.execute("select count(*) as n from storage.objects where name like %s", (f"{u.id}/%",)).fetchone()["n"]
-        assert objs == 0
+        assert c.execute("select count(*) as n from accounts where id = %s", (u.id,)).fetchone()["n"] == 0
+        assert c.execute('select count(*) as n from neon_auth."user" where id = %s', (u.id,)).fetchone()["n"] == 0
+    assert storage.list_prefix(u.id) == [] and storage.list_prefix(f"exports/{u.id}") == []
+
+
+def test_long_eval_run_continues_in_a_new_job(client, make_user, monkeypatch):
+    from app import evals, queue
+    from app.db import user_conn
+
+    u = make_user()
+    for i in range(3):
+        client.post("/golden", headers=u.h, json={"question": f"Unknown thing {i}?", "sources": []})
+    sent = []
+    monkeypatch.setattr(queue, "send", lambda *a, **k: sent.append(a))
+    rid = client.post("/runs", headers=u.h, json={"change": "slow"}).json()["id"]
+    assert sent == [("eval", u.id, rid)]
+    calls = {"n": 0}
+
+    def one_question(*a, **k):
+        calls["n"] += 1
+        return pipeline_run(*a, **k)
+
+    pipeline_run = evals.pipeline.run
+    monkeypatch.setattr(evals.pipeline, "run", one_question)
+    evals.run(u.id, rid, deadline=time.monotonic() - 1)  # no time left at all: nothing is answered
+    assert calls["n"] == 0 and sent[-1] == ("eval", u.id, rid) and len(sent) == 2
+    with user_conn(u.id) as c:  # one answer already saved by an earlier worker
+        row = {"question": "Unknown thing 0?", "recall": 1.0, "faithful": 1.0, "relevance": 1.0, "hops": 1,
+               "seconds": 0.1, "refused": True, "cost": 0.0}
+        c.execute("update eval_runs set per_question = %s where id = %s", (json.dumps([row]), rid))
+    evals.run(u.id, rid)
+    assert calls["n"] == 2
+    run = client.get("/runs", headers=u.h).json()[0]
+    assert run["gate"] in ("passed", "failed")
+    evals.run(u.id, rid)  # delivered twice: ignored
+    assert calls["n"] == 2
 
 
 def test_eval_run_gate_and_compare(client, make_user):

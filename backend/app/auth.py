@@ -1,30 +1,32 @@
-"""Caller identity: verify the Supabase access token (or a personal API key)."""
+"""Caller identity: verify the Neon Auth token (or a personal API key), then load the account.
+
+The account row is created on the first call. That is where paused sign-ups are
+enforced, and every call checks that the account isn't suspended."""
 
 from __future__ import annotations
 
 import hashlib
-import time
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass
 
 import jwt
 from fastapi import Depends, HTTPException, Request
 from jwt import PyJWKClient
 
 from .config import get_settings
+from .db import service_conn
 
 _jwks_client: PyJWKClient | None = None
+SUSPENDED = "This account is suspended."
 
 
 @dataclass
 class Caller:
     user_id: str
     email: str
-    claims: dict = field(default_factory=dict)
-    token: str = ""  # the raw JWT, forwarded to Supabase Storage; empty for API-key callers
-
-    @property
-    def is_admin(self) -> bool:
-        return (self.claims.get("app_metadata") or {}).get("role") == "admin"
+    name: str = ""
+    is_admin: bool = False
+    via_api_key: bool = False
 
 
 def _jwks() -> PyJWKClient:
@@ -35,30 +37,18 @@ def _jwks() -> PyJWKClient:
 
 
 def verify_jwt(token: str) -> dict:
-    """Return the token's claims, or raise 401. Accepts the project's asymmetric
-    signing keys (JWKS) and, if configured, the legacy HS256 secret."""
+    """Return the token's claims, or raise 401. Only Neon Auth's EdDSA keys are accepted."""
     s = get_settings()
     try:
-        header = jwt.get_unverified_header(token)
-    except jwt.PyJWTError as e:
-        raise HTTPException(401, "Invalid token") from e
-    alg = header.get("alg", "")
-    opts = {"require": ["exp", "sub"]}
-    try:
-        if alg == "HS256":
-            if not s.supabase_jwt_secret:
-                raise HTTPException(401, "Invalid token")
-            claims = jwt.decode(token, s.supabase_jwt_secret, algorithms=["HS256"], audience="authenticated", options=opts)
-        else:
-            key = _jwks().get_signing_key_from_jwt(token)
-            claims = jwt.decode(token, key.key, algorithms=[alg], audience="authenticated", options=opts)
+        key = _jwks().get_signing_key_from_jwt(token)
+        claims = jwt.decode(token, key.key, algorithms=["EdDSA"], audience=s.issuer, issuer=s.issuer,
+                            options={"require": ["exp", "sub", "iss", "aud"]})
+        claims["sub"] = str(uuid.UUID(claims["sub"]))
     except jwt.ExpiredSignatureError as e:
         raise HTTPException(401, "Token expired") from e
-    except HTTPException:
-        raise
     except Exception as e:  # bad signature, wrong audience, unreachable JWKS
         raise HTTPException(401, "Invalid token") from e
-    if claims.get("role") != "authenticated":
+    if claims.get("role") == "anonymous" or not claims.get("email"):
         raise HTTPException(401, "Invalid token")
     return claims
 
@@ -68,17 +58,30 @@ def hash_api_key(secret: str) -> str:
 
 
 def _from_api_key(secret: str) -> Caller:
-    from .db import service_conn
-
     with service_conn() as conn:
         row = conn.execute("select public.resolve_api_key(%s) as owner", (hash_api_key(secret),)).fetchone()
         owner = row["owner"] if row else None
         if not owner:
             raise HTTPException(401, "Invalid API key")
-        found = conn.execute("select email from auth.users where id = %s", (owner,)).fetchone()
-    now = int(time.time())
-    claims = {"sub": str(owner), "role": "authenticated", "aud": "authenticated", "exp": now + 300, "app_metadata": {}}
-    return Caller(user_id=str(owner), email=found["email"] if found else "", claims=claims)
+        email = conn.execute("select email from accounts where id = %s", (owner,)).fetchone()["email"]
+    return Caller(user_id=str(owner), email=email, via_api_key=True)
+
+
+def _load_account(user_id: str, email: str, name: str) -> None:
+    with service_conn() as conn:
+        a = conn.execute("select email, suspended_at, last_seen_at < now() - interval '1 hour' as stale "
+                         "from accounts where id = %s", (user_id,)).fetchone()
+        if a is None:
+            if conn.execute("select signups_paused from app_settings where id = 1").fetchone()["signups_paused"]:
+                raise HTTPException(403, "Sign-ups are paused right now. Try again later.")
+            # Two first requests can race; the second one waits, then does nothing.
+            conn.execute("insert into accounts (id, email) values (%s, %s) on conflict do nothing", (user_id, email))
+            conn.execute("insert into profiles (owner_id, name) values (%s, %s) on conflict do nothing", (user_id, name))
+            return
+        if a["suspended_at"]:
+            raise HTTPException(403, SUSPENDED)
+        if a["stale"] or a["email"] != email:
+            conn.execute("update accounts set last_seen_at = now(), email = %s where id = %s", (email, user_id))
 
 
 def current_user(request: Request) -> Caller:
@@ -89,13 +92,18 @@ def current_user(request: Request) -> Caller:
     if token.startswith("pf_live_"):
         return _from_api_key(token)
     claims = verify_jwt(token)
-    return Caller(user_id=claims["sub"], email=claims.get("email", ""), claims=claims, token=token)
+    # Neon Auth can be set to let unverified people in. Proofed never does: ADMIN_EMAILS
+    # is only safe when the person has proved they own the address.
+    if claims.get("emailVerified") is not True:
+        raise HTTPException(403, "Verify your email first.")
+    email, name = claims["email"].lower(), (claims.get("name") or "").strip()[:80]
+    _load_account(claims["sub"], email, name)
+    return Caller(user_id=claims["sub"], email=email, name=name, is_admin=email in get_settings().admins)
 
 
 def require_admin(caller: Caller = Depends(current_user)) -> Caller:
-    """Admin routes answer 404 to everyone else, so their existence isn't revealed."""
-    if not caller.is_admin or not caller.token:
-        raise HTTPException(404, "Not found")
-    if get_settings().admin_require_mfa and caller.claims.get("aal") != "aal2":
+    """Admin routes answer 404 to everyone else, so their existence isn't revealed.
+    API keys never carry admin rights."""
+    if not caller.is_admin:
         raise HTTPException(404, "Not found")
     return caller

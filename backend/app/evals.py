@@ -1,4 +1,5 @@
-"""Eval runs over the user's golden set, in a background thread, paced like every LLM call.
+"""Eval runs over the user's golden set, run by the worker and paced like every LLM call.
+A run too long for one worker saves its place and continues in a new job.
 
 Metrics per question:
 - recall: share of the expected sources (document names) the answer cited
@@ -13,17 +14,15 @@ from __future__ import annotations
 import logging
 import re
 import statistics
-import threading
 import time
 
 from psycopg.types.json import Jsonb
 
-from . import llm, usersettings
+from . import llm, queue, usersettings
 from .agent import pipeline
-from .db import owner_claims, user_conn
+from .db import user_conn
 
 log = logging.getLogger("proofed.evals")
-_running: set[str] = set()
 
 
 def _norm(s: str) -> str:
@@ -64,23 +63,24 @@ def p95(values: list[float]) -> float:
     return s[min(len(s) - 1, int(round(0.95 * (len(s) - 1))))]
 
 
-def execute(owner: str, run_id: str) -> None:
-    claims = owner_claims(owner)
-    with user_conn(claims) as conn:
+def execute(owner: str, run_id: str, deadline: float | None = None) -> bool:
+    """Returns False when it stopped at the deadline with questions left."""
+    with user_conn(owner) as conn:
         golden = conn.execute("select id, question, reference, sources from golden_questions order by n").fetchall()
         prof = usersettings.profile(conn)
         thresholds = usersettings.thresholds(conn)
         api_key = usersettings.gemini_key(conn)
         conn.execute("update eval_runs set progress_total = %s, profile_version = %s where id = %s",
                      (len(golden), prof["version"], run_id))
-    rows: list[dict] = []
-    latencies: list[float] = []
-    costs: list[float] = []
-    for i, g in enumerate(golden):
-        with user_conn(claims) as conn:
+        # Answers already saved by an earlier worker on this run.
+        rows: list[dict] = conn.execute("select per_question from eval_runs where id = %s", (run_id,)).fetchone()["per_question"]
+    for i, g in enumerate(golden[len(rows):], start=len(rows)):
+        if deadline is not None and time.monotonic() > deadline:
+            return False
+        with user_conn(owner) as conn:
             state = conn.execute("select gate from eval_runs where id = %s", (run_id,)).fetchone()
             if not state or state["gate"] != "running":
-                return  # cancelled or deleted
+                return True  # cancelled or deleted
             t0 = time.monotonic()
             res = pipeline.run(conn, owner, g["question"], [], prof, api_key)
             secs = time.monotonic() - t0
@@ -109,8 +109,6 @@ def execute(owner: str, run_id: str) -> None:
                 else:
                     faith = 1.0 if m.get("faithfulness") == "passed" else 0.8
                     rel = min(1.0, overlap(answer, g["reference"]) * 1.25) if g["reference"] else 1.0
-            latencies.append(secs)
-            costs.append(cost)
             row = {
                 "question": g["question"],
                 "recall": round(rec, 2),
@@ -119,6 +117,7 @@ def execute(owner: str, run_id: str) -> None:
                 "hops": m.get("trace", {}).get("hops", 0),
                 "seconds": round(secs, 2),
                 "refused": refused,
+                "cost": cost,
             }
             rows.append(row)
             conn.execute(
@@ -133,8 +132,8 @@ def execute(owner: str, run_id: str) -> None:
         return round(statistics.fmean(vals), 3) if vals else 0.0
 
     faithfulness, relevance, rec = mean("faithful"), mean("relevance"), mean("recall")
-    p = round(p95(latencies), 2)
-    cost = round(statistics.fmean(costs), 5) if costs else 0.0
+    p = round(p95([r["seconds"] for r in rows]), 2)
+    cost = round(statistics.fmean(r["cost"] for r in rows), 5) if rows else 0.0
     failed = []
     if faithfulness < thresholds["faithfulness"]:
         failed.append(f"faithfulness {faithfulness:.2f} < {thresholds['faithfulness']:.2f}")
@@ -146,26 +145,34 @@ def execute(owner: str, run_id: str) -> None:
         failed.append(f"p95 {p:.1f} s > {thresholds['p95']:.1f} s")
     if cost > thresholds["cost"]:
         failed.append(f"cost ${cost:.4f} > ${thresholds['cost']:.4f}")
-    with user_conn(claims) as conn:
+    with user_conn(owner) as conn:
         conn.execute(
             "update eval_runs set faithfulness = %s, relevance = %s, recall = %s, p95 = %s, cost = %s, gate = %s, "
             "failed_on = %s, finished_at = now() where id = %s and gate = 'running'",
             (faithfulness, relevance, rec, p, cost, "failed" if failed else "passed", "; ".join(failed) or None, run_id),
         )
         conn.execute("update profiles set setup = setup || '{\"ranEval\": true}' where owner_id = %s", (owner,))
+    return True
 
 
-def start(owner: str, run_id: str) -> None:
-    def work() -> None:
-        _running.add(run_id)
-        try:
-            execute(owner, run_id)
-        except Exception:
-            log.exception("eval run %s failed", run_id)
-            with user_conn(owner_claims(owner)) as conn:
-                conn.execute("update eval_runs set gate = 'failed', failed_on = 'run error', finished_at = now() "
-                             "where id = %s and gate = 'running'", (run_id,))
-        finally:
-            _running.discard(run_id)
-
-    threading.Thread(target=work, name=f"eval-{run_id[:8]}", daemon=True).start()
+def run(owner: str, run_id: str, deadline: float | None = None) -> None:
+    with user_conn(owner) as conn:
+        # One worker per run. A dead worker's lease runs out before SQS redelivers its job.
+        mine = conn.execute(
+            "update eval_runs set lease_until = now() + interval '15 minutes' "
+            "where id = %s and gate = 'running' and (lease_until is null or lease_until < now()) returning id",
+            (run_id,)).fetchone()
+    if not mine:
+        return
+    try:
+        finished = execute(owner, run_id, deadline)
+    except Exception:
+        log.exception("eval run %s failed", run_id)
+        with user_conn(owner) as conn:
+            conn.execute("update eval_runs set gate = 'failed', failed_on = 'run error', finished_at = now() "
+                         "where id = %s and gate = 'running'", (run_id,))
+        return
+    if not finished:
+        with user_conn(owner) as conn:
+            conn.execute("update eval_runs set lease_until = null where id = %s", (run_id,))
+        queue.send("eval", owner, run_id)

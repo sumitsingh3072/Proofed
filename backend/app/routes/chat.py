@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from .. import kv, usersettings
 from ..agent import pipeline
 from ..auth import Caller, current_user
-from .common import conn_for, relative_day
+from .common import UserConn, relative_day
 from .me import effective_limits, mark
 
 router = APIRouter()
@@ -52,7 +52,7 @@ def session_out(conn: Connection, s: dict, with_messages: bool = True) -> dict:
 
 
 @router.get("/sessions")
-def sessions(conn: Connection = Depends(conn_for)):
+def sessions(conn: Connection = UserConn):
     rows = conn.execute("select * from chat_sessions order by updated_at desc limit 50").fetchall()
     return [session_out(conn, s) for s in rows]
 
@@ -62,7 +62,7 @@ class NewSession(BaseModel):
 
 
 @router.post("/sessions")
-def new_session(body: NewSession, _: Caller = Depends(current_user), conn: Connection = Depends(conn_for)):
+def new_session(body: NewSession, _: Caller = Depends(current_user), conn: Connection = UserConn):
     t = body.title.strip() or "New question"
     title = t if len(t) <= 48 else t[:46] + "…"
     s = conn.execute("insert into chat_sessions (title) values (%s) returning *", (title,)).fetchone()
@@ -70,7 +70,7 @@ def new_session(body: NewSession, _: Caller = Depends(current_user), conn: Conne
 
 
 @router.get("/sessions/{sid}")
-def get_session(sid: str, conn: Connection = Depends(conn_for)):
+def get_session(sid: str, conn: Connection = UserConn):
     s = conn.execute("select * from chat_sessions where id = %s", (_uuid(sid),)).fetchone()
     if not s:
         raise HTTPException(404, "Chat not found")
@@ -78,7 +78,7 @@ def get_session(sid: str, conn: Connection = Depends(conn_for)):
 
 
 @router.delete("/sessions/{sid}")
-def delete_session(sid: str, caller: Caller = Depends(current_user), conn: Connection = Depends(conn_for)):
+def delete_session(sid: str, caller: Caller = Depends(current_user), conn: Connection = UserConn):
     conn.execute("delete from chat_sessions where id = %s", (_uuid(sid),))
     kv.delete(f"chat:{caller.user_id}:{sid}")
     return {"ok": True}
@@ -99,7 +99,7 @@ def scope_ids(conn: Connection, doc_type: str | None) -> tuple[list[str] | None,
 
 
 @router.get("/scope")
-def scope(doc_type: str | None = None, conn: Connection = Depends(conn_for)):
+def scope(doc_type: str | None = None, conn: Connection = UserConn):
     _, n, total = scope_ids(conn, doc_type)
     return {"inScope": n, "total": total}
 
@@ -130,7 +130,7 @@ def remember(user_id: str, sid: str, turns: list[dict]) -> None:
 
 
 @router.post("/sessions/{sid}/ask")
-def ask(sid: str, body: AskIn, caller: Caller = Depends(current_user), conn: Connection = Depends(conn_for)):
+def ask(sid: str, body: AskIn, caller: Caller = Depends(current_user), conn: Connection = UserConn):
     sid = _uuid(sid)
     question = re.sub(r"\s+", " ", body.question).strip()
     if not question:
@@ -177,7 +177,7 @@ class FeedbackIn(BaseModel):
 
 
 @router.post("/messages/{mid}/feedback")
-def feedback(mid: str, body: FeedbackIn, caller: Caller = Depends(current_user), conn: Connection = Depends(conn_for)):
+def feedback(mid: str, body: FeedbackIn, caller: Caller = Depends(current_user), conn: Connection = UserConn):
     if body.value not in ("up", "down"):
         raise HTTPException(400, "Use up or down")
     m = conn.execute("select id, session_id, created_at from messages where id = %s and role = 'assistant'",
@@ -199,7 +199,7 @@ def feedback(mid: str, body: FeedbackIn, caller: Caller = Depends(current_user),
 
 
 @router.get("/suggestions")
-def suggestions(conn: Connection = Depends(conn_for)):
+def suggestions(conn: Connection = UserConn):
     """Starter questions written from the user's own documents (headings and clause titles)."""
     docs = conn.execute(
         "select id, name, outline from documents where status = 'ready' order by created_at limit 6"

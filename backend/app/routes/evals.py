@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from psycopg import Connection
 from pydantic import BaseModel
 
-from .. import evals
+from .. import queue
 from ..auth import Caller
-from .common import conn_for, relative_day, writable
+from ..config import get_settings
+from ..db import user_conn
+from .common import UserConn, relative_day, writable
 
 router = APIRouter()
 
@@ -28,7 +30,7 @@ def golden_out(r: dict) -> dict:
 
 
 @router.get("/golden")
-def golden(conn: Connection = Depends(conn_for)):
+def golden(conn: Connection = UserConn):
     return [golden_out(r) for r in conn.execute("select * from golden_questions order by n").fetchall()]
 
 
@@ -40,7 +42,7 @@ class GoldenIn(BaseModel):
 
 
 @router.post("/golden")
-def add_golden(body: GoldenIn, _: Caller = Depends(writable), conn: Connection = Depends(conn_for)):
+def add_golden(body: GoldenIn, _: Caller = Depends(writable), conn: Connection = UserConn):
     if not body.question.strip():
         raise HTTPException(400, "Write the question first")
     n = conn.execute("select coalesce(max(n), 0) + 1 as n from golden_questions").fetchone()["n"]
@@ -54,13 +56,13 @@ def add_golden(body: GoldenIn, _: Caller = Depends(writable), conn: Connection =
 
 
 @router.delete("/golden/{gid}")
-def remove_golden(gid: str, _: Caller = Depends(writable), conn: Connection = Depends(conn_for)):
+def remove_golden(gid: str, _: Caller = Depends(writable), conn: Connection = UserConn):
     conn.execute("delete from golden_questions where id = %s", (_uuid(gid),))
     return {"ok": True}
 
 
 @router.get("/feedback")
-def inbox(conn: Connection = Depends(conn_for)):
+def inbox(conn: Connection = UserConn):
     rows = conn.execute(
         "select id, question, comment, created_at from feedback where value = 'down' and not dismissed "
         "order by created_at desc"
@@ -70,7 +72,7 @@ def inbox(conn: Connection = Depends(conn_for)):
 
 
 @router.post("/feedback/{fid}/dismiss")
-def dismiss(fid: str, conn: Connection = Depends(conn_for)):
+def dismiss(fid: str, conn: Connection = UserConn):
     conn.execute("update feedback set dismissed = true where id = %s", (_uuid(fid),))
     return {"ok": True}
 
@@ -90,7 +92,7 @@ def run_out(r: dict) -> dict:
 
 
 @router.get("/runs")
-def runs(conn: Connection = Depends(conn_for)):
+def runs(conn: Connection = UserConn):
     rows = conn.execute("select * from eval_runs where gate <> 'cancelled' order by n desc limit 30").fetchall()
     return [run_out(r) for r in rows]
 
@@ -100,34 +102,31 @@ class RunIn(BaseModel):
 
 
 @router.post("/runs")
-def start_run(body: RunIn, tasks: BackgroundTasks, caller: Caller = Depends(writable),
-              conn: Connection = Depends(conn_for)):
-    if conn.execute("select 1 from eval_runs where gate = 'running'").fetchone():
-        raise HTTPException(409, "A run is already in progress. Cancel it or wait for it to finish.")
-    total = conn.execute("select count(*) as n from golden_questions").fetchone()["n"]
-    if total == 0:
-        raise HTTPException(400, "Add at least one golden question first.")
-    n = conn.execute("select coalesce(max(n), 0) + 1 as n from eval_runs").fetchone()["n"]
-    from ..config import get_settings
-
-    r = conn.execute(
-        "insert into eval_runs (n, change, commit_sha, progress_total) values (%s, %s, %s, %s) returning *",
-        (n, body.change.strip()[:120] or "Manual run", get_settings().commit_sha, total),
-    ).fetchone()
-    # Background tasks run after this request's transaction commits, so the thread sees the row.
-    tasks.add_task(evals.start, caller.user_id, str(r["id"]))
+def start_run(body: RunIn, caller: Caller = Depends(writable)):
+    with user_conn(caller.user_id) as conn:
+        if conn.execute("select 1 from eval_runs where gate = 'running'").fetchone():
+            raise HTTPException(409, "A run is already in progress. Cancel it or wait for it to finish.")
+        total = conn.execute("select count(*) as n from golden_questions").fetchone()["n"]
+        if total == 0:
+            raise HTTPException(400, "Add at least one golden question first.")
+        n = conn.execute("select coalesce(max(n), 0) + 1 as n from eval_runs").fetchone()["n"]
+        r = conn.execute(
+            "insert into eval_runs (n, change, commit_sha, progress_total) values (%s, %s, %s, %s) returning *",
+            (n, body.change.strip()[:120] or "Manual run", get_settings().commit_sha, total),
+        ).fetchone()
+    queue.send("eval", caller.user_id, str(r["id"]))
     return run_out(r)
 
 
 @router.post("/runs/{rid}/cancel")
-def cancel_run(rid: str, conn: Connection = Depends(conn_for)):
+def cancel_run(rid: str, conn: Connection = UserConn):
     conn.execute("update eval_runs set gate = 'cancelled', finished_at = now() where id = %s and gate = 'running'",
                  (_uuid(rid),))
     return {"ok": True}
 
 
 @router.get("/runs/compare")
-def compare(a: str, b: str, conn: Connection = Depends(conn_for)):
+def compare(a: str, b: str, conn: Connection = UserConn):
     ra = conn.execute("select * from eval_runs where id = %s", (_uuid(a),)).fetchone()
     rb = conn.execute("select * from eval_runs where id = %s", (_uuid(b),)).fetchone()
     if not ra or not rb:

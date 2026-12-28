@@ -1,9 +1,8 @@
-"""Admin console. Every route needs app_metadata.role == "admin" and answers 404 otherwise.
+"""Admin console. Every route needs an account listed in ADMIN_EMAILS and answers 404 otherwise.
 
 Only this module uses the service connection for cross-account reads, and it reads
 counts and sizes only: never another user's text, questions or answers. Every action
-writes a row to admin_audit. Suspending a user uses the Supabase Auth admin API,
-the one place the service role key is used."""
+writes a row to admin_audit. Suspending an account blocks every API call it makes."""
 
 from __future__ import annotations
 
@@ -11,12 +10,11 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from .. import llm
+from .. import llm, queue, storage
 from ..auth import Caller, require_admin
 from ..config import get_settings
 from ..db import service_conn
@@ -45,11 +43,12 @@ def _service_checks() -> list[dict]:
         db = ("Healthy", "ok", f"{(time.monotonic() - t0) * 1000:.0f} ms round trip")
     except Exception:
         db = ("Down", "bad", "Database unreachable")
-    worker_alive = runner._thread is not None and runner._thread.is_alive()
     out.append({"name": "API", "host": "FastAPI", "info": f"Commit {s.commit_sha}", "status": "Live", "tone": "ok"})
-    out.append({"name": "Ingest worker", "host": "In the API process", "info": "Thread running" if worker_alive else
-                "Thread stopped", "status": "Live" if worker_alive else "Stopped", "tone": "ok" if worker_alive else "bad"})
-    out.append({"name": "Postgres and pgvector", "host": "Supabase", "info": db[2], "status": db[0], "tone": db[1]})
+    sqs = bool(s.sqs_queue_url)
+    out.append({"name": "Job worker", "host": "SQS and Lambda" if sqs else "In the API process",
+                "info": "Jobs go to the queue" if sqs else "Local mode: no queue set", "status": "Configured" if sqs else "Local",
+                "tone": "ok"})
+    out.append({"name": "Postgres and pgvector", "host": "Neon", "info": db[2], "status": db[0], "tone": db[1]})
     redis = bool(s.upstash_redis_rest_url and s.upstash_redis_rest_token)
     out.append({"name": "Chat memory", "host": "Upstash Redis" if redis else "In-process fallback",
                 "info": "Configured" if redis else "Set UPSTASH_REDIS_REST_URL to share memory across processes",
@@ -68,14 +67,14 @@ def overview(caller: Caller = Depends(require_admin)):
     now = datetime.now(UTC)
     with service_conn() as c:
         users = c.execute(
-            "select u.id, u.email, u.created_at, u.banned_until, u.last_sign_in_at, "
+            "select u.id, u.email, u.created_at, u.suspended_at, u.last_seen_at, "
             "(select count(*) from documents d where d.owner_id = u.id and d.status <> 'failed') as docs, "
             "(select coalesce(sum(size_bytes), 0) from documents d where d.owner_id = u.id and d.status <> 'failed') as bytes, "
             "(select coalesce(sum(questions), 0) from usage_daily q where q.owner_id = u.id and q.day > current_date - 7) as q7 "
-            "from auth.users u order by bytes desc, u.created_at desc limit 50"
+            "from accounts u order by bytes desc, u.created_at desc limit 50"
         ).fetchall()
         n_users = c.execute("select count(*) as n, count(*) filter (where created_at > now() - interval '7 days') as week "
-                            "from auth.users").fetchone()
+                            "from accounts").fetchone()
         active = c.execute("select count(*) as n from usage_daily where day = current_date").fetchone()["n"]
         docs = c.execute("select count(*) as n, count(*) filter (where created_at > now() - interval '7 days') as week "
                          "from documents where status <> 'failed'").fetchone()
@@ -86,8 +85,8 @@ def overview(caller: Caller = Depends(require_admin)):
         downs = c.execute("select count(*) filter (where value = 'down') as down, count(*) as n from feedback "
                           "where created_at > now() - interval '7 days'").fetchone()
         db_mb = c.execute("select pg_database_size(current_database()) / 1048576.0 as mb").fetchone()["mb"]
-        files_gb = c.execute("select coalesce(sum((metadata ->> 'size')::bigint), 0) / 1073741824.0 as gb "
-                             "from storage.objects where bucket_id = 'documents'").fetchone()["gb"]
+        files_gb = c.execute("select coalesce(sum(size_bytes), 0) / 1073741824.0 as gb "
+                             "from documents where status <> 'failed'").fetchone()["gb"]
         days = c.execute(
             "select g.day::date as day, coalesce(sum(q.questions), 0) as questions, count(q.owner_id) as active "
             "from generate_series(current_date - 13, current_date, interval '1 day') g(day) "
@@ -103,7 +102,7 @@ def overview(caller: Caller = Depends(require_admin)):
         evals_ = c.execute("select avg(faithfulness) as f, avg(recall) as r, avg(p95) as p from eval_runs "
                            "where gate in ('passed', 'failed') and finished_at > now() - interval '7 days'").fetchone()
         audit_rows = c.execute("select a.created_at, a.action, a.target, u.email from admin_audit a "
-                               "left join auth.users u on u.id = a.actor_id order by a.created_at desc limit 12").fetchall()
+                               "left join accounts u on u.id = a.actor_id order by a.created_at desc limit 12").fetchall()
         flags = c.execute("select * from app_settings where id = 1").fetchone()
 
     refused_pct = (answers["refused"] / answers["n"] * 100) if answers["n"] else 0.0
@@ -127,12 +126,12 @@ def overview(caller: Caller = Depends(require_admin)):
                        "tone": "ok"})
 
     def status_of(u: dict) -> str:
-        if u["banned_until"] and u["banned_until"] > now:
+        if u["suspended_at"]:
             return "Suspended"
         if u["docs"] >= 20:
             return "At file limit"
-        last = u["last_sign_in_at"]
-        if last and (now - last).days >= 14:
+        last = u["last_seen_at"]
+        if (now - last).days >= 14:
             return f"Inactive {(now - last).days} d"
         return "Active"
 
@@ -151,8 +150,8 @@ def overview(caller: Caller = Depends(require_admin)):
         ],
         "services": services,
         "limits": [
-            {"name": "Database", "per": "Supabase", "used": round(db_mb), "cap": 500, "unit": "MB"},
-            {"name": "File storage", "per": "Supabase", "used": round(files_gb, 3), "cap": 1, "unit": "GB"},
+            {"name": "Database", "per": "Neon", "used": round(db_mb), "cap": 500, "unit": "MB"},
+            {"name": "File storage", "per": "S3", "used": round(files_gb, 3), "cap": 5, "unit": "GB"},
             {"name": "Questions (≈ Gemini calls ÷ 3)", "per": "today", "used": int(q_today), "cap": 500, "unit": ""},
         ],
         "days": [[str(d["day"].day), int(d["questions"]), int(d["active"])] for d in days],
@@ -191,15 +190,10 @@ def _uid(v: str) -> str:
         raise HTTPException(404, "User not found") from e
 
 
-def _auth_admin(method: str, path: str, json: dict) -> None:
-    s = get_settings()
-    if not s.supabase_service_role_key:
-        raise HTTPException(503, "SUPABASE_SERVICE_ROLE_KEY is not set")
-    r = httpx.request(method, f"{s.supabase_url.rstrip('/')}/auth/v1/admin/{path}", json=json, timeout=15,
-                      headers={"Authorization": f"Bearer {s.supabase_service_role_key}",
-                               "apikey": s.supabase_service_role_key})
-    if r.status_code >= 300:
-        raise HTTPException(502, "Supabase Auth refused the change")
+def _set_suspended(conn, uid: str, on: bool) -> None:
+    r = conn.execute("update accounts set suspended_at = case when %s then now() end where id = %s", (on, uid))
+    if r.rowcount == 0:
+        raise HTTPException(404, "User not found")
 
 
 class ReasonIn(BaseModel):
@@ -211,8 +205,8 @@ def suspend(uid: str, body: ReasonIn, caller: Caller = Depends(require_admin)):
     uid = _uid(uid)
     if uid == caller.user_id:
         raise HTTPException(400, "You can't suspend yourself")
-    _auth_admin("PUT", f"users/{uid}", {"ban_duration": "876000h"})
     with service_conn() as c:
+        _set_suspended(c, uid, True)
         audit(c, caller.user_id, f"Suspended {uid[:8]}", body.reason, {"user": uid})
     return {"ok": True}
 
@@ -220,8 +214,8 @@ def suspend(uid: str, body: ReasonIn, caller: Caller = Depends(require_admin)):
 @router.post("/users/{uid}/restore")
 def restore(uid: str, caller: Caller = Depends(require_admin)):
     uid = _uid(uid)
-    _auth_admin("PUT", f"users/{uid}", {"ban_duration": "none"})
     with service_conn() as c:
+        _set_suspended(c, uid, False)
         audit(c, caller.user_id, f"Restored {uid[:8]}", "", {"user": uid})
     return {"ok": True}
 
@@ -251,18 +245,17 @@ def raise_quota(uid: str, body: QuotaIn, caller: Caller = Depends(require_admin)
 
 @router.post("/ingest/retry")
 def retry_failed(caller: Caller = Depends(require_admin)):
-    """Requeue failed jobs whose file is still in this process's hand-off cache; others need a re-upload."""
-    from .. import storage
-
+    """Requeue failed jobs whose file reached S3; the others need a re-upload."""
     with service_conn() as c:
-        rows = c.execute("select j.id, j.document_id from ingest_jobs j join documents d on d.id = j.document_id "
-                         "where j.status = 'failed' and d.status = 'failed'").fetchall()
-        ok = [r for r in rows if storage.peek_for_worker(str(r["document_id"])) is not None]
+        rows = c.execute("select distinct d.id, d.owner_id, d.storage_path from ingest_jobs j "
+                         "join documents d on d.id = j.document_id "
+                         "where j.status = 'failed' and d.status = 'failed' limit 50").fetchall()
+        ok = [r for r in rows if storage.size(r["storage_path"]) is not None]
         for r in ok:
-            c.execute("update ingest_jobs set status = 'queued', attempts = 0, error = null where id = %s", (r["id"],))
-            c.execute("update documents set status = 'queued', error = null where id = %s", (r["document_id"],))
+            runner.enqueue(c, str(r["id"]))
         audit(c, caller.user_id, f"Retried {len(ok)} failed ingests", "", {"found": len(rows)})
-    runner.wake()
+    for r in ok:
+        queue.send("ingest", str(r["owner_id"]), str(r["id"]))
     return {"retried": len(ok), "needReupload": len(rows) - len(ok)}
 
 

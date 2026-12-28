@@ -1,5 +1,5 @@
-"""FastAPI app. Startup loads the embedding and rerank models once and starts the
-in-process ingest worker."""
+"""FastAPI app. Run with uvicorn, startup loads the embedding and rerank models once.
+On Lambda (lambda_api.py) they load on first use."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import db, models
 from .admin.routes import router as admin_router
 from .config import get_settings
-from .ingest import runner
 from .routes import chat, documents, evals, me, settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -28,10 +27,7 @@ async def lifespan(app: FastAPI):
     models.reranker()
     rss = psutil.Process(os.getpid()).memory_info().rss / 1048576
     log.info("models loaded (%s); RSS %.0f MB", s.embedder, rss)
-    if s.run_ingest_worker and s.database_url:
-        runner.start()
     yield
-    runner.stop()
     db.close_pool()
 
 
@@ -54,7 +50,7 @@ def health():
     except Exception:
         ok = False
     rss = psutil.Process(os.getpid()).memory_info().rss / 1048576
-    return {"ok": ok, "db": ok, "rssMb": round(rss), "worker": bool(runner._thread and runner._thread.is_alive())}
+    return {"ok": ok, "db": ok, "rssMb": round(rss), "commit": get_settings().commit_sha}
 
 
 for r in (me.router, documents.router, chat.router, evals.router, settings.router, admin_router):
