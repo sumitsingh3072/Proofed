@@ -206,3 +206,8 @@ You do this phase by hand. See `docs/SETUP.md`.
 ## Session log
 
 <!-- Newest first. One entry per session: date, phase, what landed, what's left, decisions. -->
+
+### 2026-12-28: hosting moved to AWS and Neon
+- **Decision:** Vercel, AWS Lambda (API and worker), S3, SQS and Neon replace Supabase and Render. Where phases above mention Supabase or Render, `CLAUDE.md` and `docs/SETUP.md` are the current truth.
+- **Done:** Neon Auth sign-in, direct uploads to S3, background jobs and exports, code-based password reset, CloudFormation and the deploy workflow. PDF processing on a small CPU is about 5x faster.
+- **Left:** the user's dashboard steps in `docs/SETUP.md`, first deploy, then a check of the live site.

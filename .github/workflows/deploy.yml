@@ -1,0 +1,124 @@
+name: Backend
+
+on:
+  push:
+    branches: [main]
+    paths: [backend/**, infra/template.yaml, .github/workflows/deploy.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        file: [foundation, admin_account_evals, ingest_and_agent, aws]
+    services:
+      db:
+        image: pgvector/pgvector:pg17
+        env: { POSTGRES_PASSWORD: postgres }
+        ports: ["5577:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 3s --health-retries 20
+    defaults:
+      run: { working-directory: backend }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/cache@v4
+        with:
+          path: backend/.cache/models
+          key: models-${{ hashFiles('backend/app/config.py') }}
+      - run: uv sync --frozen
+      - run: uv run --no-sync ruff check app tests
+      - run: uv run --no-sync pytest tests/test_${{ matrix.file }}.py
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # signs in to AWS without stored keys
+    env:
+      PROJECT: ${{ vars.PROJECT_NAME || 'proofed' }}
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-southeast-1' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Collect settings
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          CorsOrigins: ${{ vars.FRONTEND_URL }}
+          DatabaseUrl: ${{ secrets.DATABASE_URL }}
+          NeonAuthBaseUrl: ${{ secrets.NEON_AUTH_BASE_URL }}
+          AdminEmails: ${{ secrets.ADMIN_EMAILS }}
+          SecretsEncryptionKey: ${{ secrets.SECRETS_ENCRYPTION_KEY }}
+          GeminiApiKey: ${{ secrets.GEMINI_API_KEY }}
+          UpstashRedisRestUrl: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UpstashRedisRestToken: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          LangfusePublicKey: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LangfuseSecretKey: ${{ secrets.LANGFUSE_SECRET_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          env = {k: v.strip() for k, v in os.environ.items()}
+          needed = {"AWS_ROLE_ARN": "variable AWS_ROLE_ARN", "CorsOrigins": "variable FRONTEND_URL",
+                    "DatabaseUrl": "secret DATABASE_URL", "NeonAuthBaseUrl": "secret NEON_AUTH_BASE_URL",
+                    "AdminEmails": "secret ADMIN_EMAILS", "SecretsEncryptionKey": "secret SECRETS_ENCRYPTION_KEY"}
+          missing = [name for key, name in needed.items() if not env.get(key)]
+          if missing:
+              sys.exit("Add these under Settings > Secrets and variables > Actions: " + ", ".join(missing))
+          env["CorsOrigins"] = ",".join(o.strip().rstrip("/") for o in env["CorsOrigins"].split(","))
+          keys = ["CorsOrigins", "DatabaseUrl", "NeonAuthBaseUrl", "AdminEmails", "SecretsEncryptionKey", "GeminiApiKey",
+                  "UpstashRedisRestUrl", "UpstashRedisRestToken", "LangfusePublicKey", "LangfuseSecretKey"]
+          with open(os.path.join(env["RUNNER_TEMP"], "params.json"), "w") as f:
+              json.dump([f"{k}={env[k]}" for k in keys if env.get(k)], f)
+          PY
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push the image
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.PROJECT }}:${{ github.sha }}
+        run: |
+          docker buildx build --platform linux/amd64 --provenance=false --push -t "$IMAGE" backend
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@v7
+      - name: Update the database
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: uv run --frozen --no-dev python -m app.migrate
+
+      - name: Deploy
+        run: |
+          python3 - <<'PY'
+          import json, os
+          path = os.path.join(os.environ["RUNNER_TEMP"], "params.json")
+          params = json.load(open(path)) + [f"ProjectName={os.environ['PROJECT']}", f"ImageUri={os.environ['IMAGE']}",
+                                            f"CommitSha={os.environ['GITHUB_SHA'][:7]}"]
+          json.dump(params, open(path, "w"))
+          PY
+          aws cloudformation deploy --stack-name "$PROJECT" --template-file infra/template.yaml \
+            --no-fail-on-empty-changeset --parameter-overrides "file://$RUNNER_TEMP/params.json"
+
+      - name: Check it answers
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "$PROJECT" \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          echo "API address (NEXT_PUBLIC_API_URL in Vercel): $URL" >> "$GITHUB_STEP_SUMMARY"
+          BODY=$(curl -sS --fail --retry 5 --retry-all-errors --max-time 60 "${URL}health")
+          echo "$BODY"
+          echo "$BODY" | jq -e --arg sha "${GITHUB_SHA::7}" '.db == true and .commit == $sha'

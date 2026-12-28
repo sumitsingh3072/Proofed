@@ -1,0 +1,156 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Proofed backend - API and worker functions, file bucket and job queue. Deployed by .github/workflows/deploy.yml.
+
+Parameters:
+  ProjectName: { Type: String, Default: proofed }
+  ImageUri: { Type: String }
+  CommitSha: { Type: String }
+  CorsOrigins: { Type: CommaDelimitedList, Description: Sites allowed to call the API and upload files }
+  DatabaseUrl: { Type: String, NoEcho: true }
+  NeonAuthBaseUrl: { Type: String }
+  AdminEmails: { Type: String, NoEcho: true }
+  SecretsEncryptionKey: { Type: String, NoEcho: true }
+  GeminiApiKey: { Type: String, NoEcho: true, Default: "" }
+  GeminiModel: { Type: String, Default: gemini-flash-latest }
+  UpstashRedisRestUrl: { Type: String, Default: "" }
+  UpstashRedisRestToken: { Type: String, NoEcho: true, Default: "" }
+  LangfusePublicKey: { Type: String, Default: "" }
+  LangfuseSecretKey: { Type: String, NoEcho: true, Default: "" }
+
+Resources:
+  Files:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-files-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: !Ref CorsOrigins
+            AllowedMethods: [GET, POST]
+            AllowedHeaders: ["*"]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - { Id: exports, Prefix: exports/, Status: Enabled, ExpirationInDays: 1 }
+
+  FailedJobs:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectName}-jobs-failed"
+      MessageRetentionPeriod: 1209600
+
+  Jobs:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectName}-jobs"
+      VisibilityTimeout: 960 # longer than the worker's 900 s
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FailedJobs.Arn
+        maxReceiveCount: 5
+
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/aws/lambda/${ProjectName}-api", RetentionInDays: 14 }
+
+  WorkerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/aws/lambda/${ProjectName}-worker", RetentionInDays: 14 }
+
+  Api:
+    Type: AWS::Lambda::Function
+    DependsOn: ApiLogs
+    Properties:
+      FunctionName: !Sub "${ProjectName}-api"
+      PackageType: Image
+      Code: { ImageUri: !Ref ImageUri }
+      Architectures: [x86_64]
+      Role: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-function"
+      MemorySize: 2048
+      Timeout: 120
+      Environment:
+        Variables:
+          DATABASE_URL: !Ref DatabaseUrl
+          NEON_AUTH_BASE_URL: !Ref NeonAuthBaseUrl
+          ADMIN_EMAILS: !Ref AdminEmails
+          S3_BUCKET: !Ref Files
+          SQS_QUEUE_URL: !Ref Jobs
+          SECRETS_ENCRYPTION_KEY: !Ref SecretsEncryptionKey
+          GEMINI_API_KEY: !Ref GeminiApiKey
+          GEMINI_MODEL: !Ref GeminiModel
+          UPSTASH_REDIS_REST_URL: !Ref UpstashRedisRestUrl
+          UPSTASH_REDIS_REST_TOKEN: !Ref UpstashRedisRestToken
+          LANGFUSE_PUBLIC_KEY: !Ref LangfusePublicKey
+          LANGFUSE_SECRET_KEY: !Ref LangfuseSecretKey
+          CORS_ORIGINS: !Join [",", !Ref CorsOrigins]
+          COMMIT_SHA: !Ref CommitSha
+
+  Worker:
+    Type: AWS::Lambda::Function
+    DependsOn: WorkerLogs
+    Properties:
+      FunctionName: !Sub "${ProjectName}-worker"
+      PackageType: Image
+      Code: { ImageUri: !Ref ImageUri }
+      ImageConfig: { Command: [app.worker.handler] }
+      Architectures: [x86_64]
+      Role: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-function"
+      MemorySize: 2048
+      Timeout: 900
+      Environment:
+        Variables: # same as the API's
+          DATABASE_URL: !Ref DatabaseUrl
+          NEON_AUTH_BASE_URL: !Ref NeonAuthBaseUrl
+          ADMIN_EMAILS: !Ref AdminEmails
+          S3_BUCKET: !Ref Files
+          SQS_QUEUE_URL: !Ref Jobs
+          SECRETS_ENCRYPTION_KEY: !Ref SecretsEncryptionKey
+          GEMINI_API_KEY: !Ref GeminiApiKey
+          GEMINI_MODEL: !Ref GeminiModel
+          UPSTASH_REDIS_REST_URL: !Ref UpstashRedisRestUrl
+          UPSTASH_REDIS_REST_TOKEN: !Ref UpstashRedisRestToken
+          LANGFUSE_PUBLIC_KEY: !Ref LangfusePublicKey
+          LANGFUSE_SECRET_KEY: !Ref LangfuseSecretKey
+          CORS_ORIGINS: !Join [",", !Ref CorsOrigins]
+          COMMIT_SHA: !Ref CommitSha
+
+  WorkerTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt Jobs.Arn
+      FunctionName: !Ref Worker
+      BatchSize: 1
+      ScalingConfig: { MaximumConcurrency: 2 }
+
+  # Public address: the app checks the sign-in token on every request itself.
+  ApiUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !Ref Api
+      AuthType: NONE
+
+  ApiUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Api
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Api
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  ApiUrl:
+    Description: Save in Vercel as NEXT_PUBLIC_API_URL
+    Value: !GetAtt ApiUrl.FunctionUrl

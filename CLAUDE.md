@@ -8,19 +8,22 @@ Read `docs/PLAN.md` at the start of every session. Work on the first phase that 
 
 | Layer | Choice | Host (free tier) |
 |---|---|---|
-| Web | Next.js (App Router), TypeScript, Tailwind, supabase-js | Vercel Hobby |
-| API + ingest worker | FastAPI, Python 3.12, `uv`, one process | Render Free (512 MB RAM) |
-| Auth, Postgres, pgvector, file storage | Supabase | Supabase Free (500 MB DB, 1 GB storage) |
+| Web | Next.js (App Router), TypeScript, Tailwind, `@neon/auth` | Vercel Hobby |
+| API and worker | FastAPI, Python 3.12, `uv`; one Docker image, two functions | AWS Lambda (2 GB RAM each) |
+| Files, job queue | S3, SQS | AWS |
+| Auth, Postgres, pgvector | Neon Auth, Neon Postgres | Neon Free |
 | Chat memory, rate limits | Redis | Upstash Free |
 | LLM (answers, rewrites, eval judge) | Gemini Flash via `google-genai` | Google AI Studio free tier |
-| Embeddings | `BAAI/bge-small-en-v1.5`, 384 dims, via `fastembed` (ONNX, CPU) | in the API process |
-| Reranker | `Xenova/ms-marco-MiniLM-L-6-v2` cross-encoder via `fastembed` | in the API process |
+| Embeddings | `BAAI/bge-small-en-v1.5`, 384 dims, via `fastembed` (ONNX, CPU) | inside the Lambda image |
+| Reranker | `Xenova/ms-marco-MiniLM-L-6-v2` cross-encoder via `fastembed` | inside the Lambda image |
 | Tracing | Langfuse | Langfuse Hobby |
 | Evals | RAGAS + own metrics, pytest | GitHub Actions |
 
-Render Free has no background workers. Ingestion runs in a thread inside the API process. It claims jobs from the `ingest_jobs` table with `select ... for update skip locked`. Don't add Celery or RQ.
+Slow work (ingestion, evals, exports) is a job: `app/queue.py` sends it to SQS after commit and `app/worker.py` runs it. Jobs may arrive twice and must stop before Lambda's 15-minute limit. With `SQS_QUEUE_URL` empty, they run in a local thread.
 
-Memory budget on Render is 512 MB. Load each model once at startup and share it. Check RSS after model load (target under 380 MB).
+Lambda's CPU is small: embed and rerank one text at a time (batches pad to the longest), and call `find_tables(use_layout=False)`.
+
+No AWS values in code. The database stores file paths only, never bucket names or URLs.
 
 ## Repo layout
 
@@ -29,17 +32,20 @@ frontend/            Next.js app (routes listed in docs/DESIGN.md)
 backend/
   app/
     main.py          FastAPI app, startup loads models
-    auth.py          verify_jwt (Supabase JWKS), require_admin
+    auth.py          verifies the Neon Auth token (JWKS), require_admin
+    storage.py       S3: upload forms, signed links
+    queue.py, worker.py, lambda_api.py   jobs and Lambda entry points
     db.py            per-request Postgres connection using the caller's JWT
     ingest/          parse, chunk, embed, version detection, job runner
     retrieval/       keyword, vector, RRF fusion, rerank
     agent/           query rewrite, multi-hop loop, evidence check, answer, citations
     admin/           aggregate metrics, health, actions, audit
-  tests/             pytest: unit + integration (against the one Supabase project, throwaway test users)
-supabase/migrations/ SQL, numbered, one change per file
+  tests/             pytest: unit + integration (throwaway Postgres in Docker, simulated S3 and SQS)
+  migrations/        SQL, numbered, applied by app.migrate
+infra/               CloudFormation: bootstrap.yaml, template.yaml
 evals/               golden set (jsonl), RAGAS runner, thresholds.yaml
 e2e/                 Playwright tests
-.github/workflows/   ci.yml (lint, tests, eval gate), health.yml (5-min ping)
+.github/workflows/   deploy.yml (tests, image, migrations, deploy)
 docs/                PLAN.md, DESIGN.md, SETUP.md
 ```
 
@@ -47,13 +53,13 @@ docs/                PLAN.md, DESIGN.md, SETUP.md
 
 1. **Isolation lives in Postgres.**
    - Every user-owned table has `owner_id uuid not null` and RLS `owner_id = auth.uid()` for all operations.
-   - The API queries Postgres with the caller's JWT, never the service key.
+   - The API queries Postgres as the caller through `user_conn(user_id)`, never with the owner role.
    - `match_chunks()` and other SQL functions are `security invoker`.
-2. **The service role key is admin-only.** Only `backend/app/admin/` may use it, and only to read aggregate views. It never reaches the browser or any non-admin route.
-3. **Storage paths are `{user_id}/{document_id}/{filename}`** in the private bucket `documents`. The bucket policy checks that the first folder equals `auth.uid()`. The browser only ever gets signed URLs that last 60 s.
+2. **The owner database connection bypasses isolation.** Use it only in `backend/app/admin/`, the worker and account set-up or deletion, and filter by owner.
+3. **Storage paths are `{user_id}/{document_id}/{filename}`** in a private bucket. The API builds the path from the signed-in user, never from input. The browser only gets short-lived signed links and upload forms.
 4. **No citation without a retrieved chunk.** The answer may cite only chunk IDs that retrieval returned in this request. Remove any unsupported claim, or refuse with "not found in your documents".
 5. **Admin access:**
-   - Admin routes need `app_metadata.role == "admin"`. TOTP (`aal2`) is optional, behind the `ADMIN_REQUIRE_MFA` setting.
+   - Admin routes need a verified email listed in `ADMIN_EMAILS`.
    - They return 404 to everyone else.
    - Every admin action writes a row to `admin_audit`.
    - Admin views show counts and sizes, never another user's text, questions or answers.
@@ -78,9 +84,7 @@ docs/                PLAN.md, DESIGN.md, SETUP.md
   - Playwright assertions and `get_page_text`.
   - Take one screenshot per screen for a final visual check.
 - **Gemini free tier is rate limited.** Every LLM call goes through `backend/app/llm.py`, which handles retry with backoff on 429, a per-minute pacer and Langfuse tracing. Eval runs must pace themselves.
-- **One Supabase project** for local work, tests and the live app (personal portfolio project, no separate dev and prod).
-  - Tests create users named `test+<uuid>@proofed.test` and delete them, with their rows and files, in teardown.
-  - Never touch other accounts' data from tests.
+- **Tests never touch Neon or AWS.** See README.md for the test database.
 - **Keep it light:** no extra environments, approval steps or process beyond what's in PLAN.md.
 - **Ask the user** when you need an account, an API key, a dashboard setting, or a paid tier. Never sign up, or type credentials anywhere, yourself.
 
@@ -93,7 +97,7 @@ cd backend && uv run pytest
 # web
 cd frontend && npm install && npm run dev
 # db
-supabase db push            # apply migrations to the linked project
+cd backend && uv run python -m app.migrate   # apply migrations to DATABASE_URL
 # evals
 cd evals && uv run python run_evals.py --profile default
 # e2e

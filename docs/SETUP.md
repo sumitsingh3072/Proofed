@@ -1,50 +1,56 @@
-# Setup: accounts and keys (you do this, about 40 minutes)
+# Setup: putting Proofed online
 
-Claude Code can't create accounts or type credentials. Do these steps yourself, then put each value in `.env` (local) or the host's secret settings. The variable names are listed in `.env.example`.
+Everything here works from a browser or phone. Nothing needs to be installed, and no AWS keys are created. Pushing to `main` deploys the backend through GitHub Actions and the site through Vercel.
 
-All of these services are free; none needs a card except where noted.
+Type secrets only into the dashboards named below, never into a file in this repository.
 
-## 1. GitHub
-1. Create a private repo named `proofed` and push this folder to it.
-2. Later (phase 5): Settings → Secrets and variables → Actions → add the secrets that CI needs: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `DATABASE_URL`, `GEMINI_API_KEY`.
+## 1. Neon (database and sign-in)
+1. console.neon.tech: create a project named `proofed` in **AWS Asia Pacific (Singapore)**.
+2. **Connect**: turn on "Pooled connection", role `neondb_owner`, and copy the connection string. This is `DATABASE_URL`.
+3. **Auth**: enable it and copy the Auth URL (it ends in `/auth`). This is `NEON_AUTH_BASE_URL`.
+4. In the Auth settings, turn on email sign-up with **Verify at sign-up**, using a **verification code**, not a link.
+5. Under trusted domains, add the site's address, for example `https://proofed-docs.vercel.app`.
+6. Google sign-in is optional. Neon's shared Google keys are meant for development; for real use add your own Google OAuth client, with `<NEON_AUTH_BASE_URL>/callback/google` as its redirect address.
 
-## 2. Supabase (one project)
-1. supabase.com → New project `proofed`. Pick the region closest to your Render region.
-2. Project Settings → API: copy the project URL, the `anon` key and the `service_role` key. The service key is for admin and tests only; never put it in the web app.
-3. Authentication → Providers: email on with "Confirm email". For Google, add an OAuth client ID and secret from Google Cloud Console (Credentials → OAuth client → Web). Google sign-in can wait until phase 4.
-4. Install the CLI (`npm i -g supabase`), run `supabase login`, then run `supabase link` in this folder.
+## 2. AWS (once per account)
+Sign in to the AWS console, pick the region **Singapore (ap-southeast-1)**, open **CloudShell**, and paste:
 
-Local work, tests and the live app all use this one project. Tests clean up after themselves.
+```bash
+curl -fsSL https://raw.githubusercontent.com/sumitsingh3072/Proofed/main/infra/bootstrap.yaml -o bootstrap.yaml && aws cloudformation deploy --stack-name proofed-bootstrap --template-file bootstrap.yaml --capabilities CAPABILITY_NAMED_IAM --parameter-overrides GitHubOwner=sumitsingh3072 GitHubRepo=Proofed && aws cloudformation describe-stacks --stack-name proofed-bootstrap --query "Stacks[0].Outputs[0].OutputValue" --output text
+```
 
-**Note:** a free Supabase project pauses after 7 days with no traffic. The 5-minute health ping from phase 7 prevents that.
+The last line printed is `AWS_ROLE_ARN`. Only this repository's `main` branch can use that role.
 
-## 3. Google AI Studio (Gemini)
-1. aistudio.google.com → Get API key → create a key. One key is enough.
-2. The free tier has per-minute and per-day request limits. The app paces itself.
+If it says the GitHub provider already exists (another project made it), run `aws cloudformation delete-stack --stack-name proofed-bootstrap`, wait a minute, and paste the command again with `CreateGitHubProvider=false` added after `GitHubRepo=Proofed`.
 
-## 4. Upstash Redis
-1. upstash.com → Create database (Regional, near Render). Copy the REST URL and token.
+## 3. GitHub (Settings > Secrets and variables > Actions)
 
-## 5. Langfuse
-1. cloud.langfuse.com → New project `proofed`. Copy the public key, the secret key and the host.
+| Secrets tab | Value |
+|---|---|
+| `DATABASE_URL` | from step 1 |
+| `NEON_AUTH_BASE_URL` | from step 1 |
+| `ADMIN_EMAILS` | your own sign-in email; it can open `/admin` |
+| `SECRETS_ENCRYPTION_KEY` | any long random string. Keep it the same forever: it unlocks users' saved Gemini keys |
+| `GEMINI_API_KEY` | from aistudio.google.com. Without it, answers are quoted from the documents instead of written |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | optional |
 
-## 6. Vercel and Render (needed in phase 7)
-1. vercel.com → sign in with GitHub. Import the repo with root directory `frontend/`, but don't deploy yet.
-2. render.com → sign in with GitHub. New Web Service from the repo, with root `backend/` and instance type Free.
-3. Add the environment variables in each dashboard yourself. Claude will give you the list.
+| Variables tab | Value |
+|---|---|
+| `AWS_ROLE_ARN` | from step 2 |
+| `FRONTEND_URL` | `https://proofed-docs.vercel.app` (no slash at the end; separate several with commas) |
+| `AWS_REGION`, `PROJECT_NAME` | optional; default `ap-southeast-1` and `proofed` |
 
-## 7. Admin account (phase 6)
-1. Sign up in the app with your own email.
-2. In the Supabase SQL editor, run:
-   ```sql
-   update auth.users
-   set raw_app_meta_data = raw_app_meta_data || '{"role":"admin"}'
-   where email = '<your email>';
-   ```
-3. Open `/admin`. Optional: set `ADMIN_REQUIRE_MFA=true` and enroll an authenticator app for extra safety.
+Then **Actions > Backend > Run workflow**. The finished run's summary shows the API address.
 
-## Local tools to install
-- Python 3.12 and `uv` (`pip install uv`)
-- Node 20+
-- Supabase CLI
-- Playwright browsers (`npx playwright install chromium`, when phase 2 reaches it)
+## 4. Vercel (Settings > Environment Variables)
+
+| Name | Value |
+|---|---|
+| `NEON_AUTH_BASE_URL` | from step 1 |
+| `NEON_AUTH_COOKIE_SECRET` | any random string of 32 or more characters |
+| `NEXT_PUBLIC_API_URL` | the API address from step 3 |
+
+Remove the old `NEXT_PUBLIC_SUPABASE_*` variables, then redeploy: `NEXT_PUBLIC_API_URL` is built into the site.
+
+## Moving to another AWS account
+Repeat step 2 there, change `AWS_ROLE_ARN` in GitHub, run the workflow, copy the files across with `aws s3 sync`, and set the new API address in Vercel. The database holds only file paths, so nothing in it changes.
